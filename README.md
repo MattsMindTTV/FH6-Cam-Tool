@@ -28,7 +28,7 @@ I'd really like to eventually add a way to adjust the screen shake amount, and a
 
 ## AI Disclosure
 
-AI has been used entirely for this mod. I know nothing about coding, but knew this had to be possible since the VR found on kofi has the ability to move the camera.
+AI has been used entirely for this mod. I know nothing about coding, but knew this had to be possible since the VR mod found on kofi has the ability to move the camera.
 
 ## Notes
 
