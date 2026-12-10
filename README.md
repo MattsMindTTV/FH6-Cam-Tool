@@ -4,7 +4,7 @@ In-game camera overlay for Forza Horizon 6 (Steam / PC).
 
 - Adjustable seat/camera position for cockpit, hood, bumper and chase cameras
 - Per-car saved settings
-- Overlay panel drawn in-game & Hide-able by pressing F2/Ins
+- Overlay panel drawn in-game & Hideable by pressing F2/Ins
 
 ## Install
 
