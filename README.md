@@ -9,7 +9,7 @@ In-game camera overlay for Forza Horizon 6 (Steam / PC).
 ## Install
 
 1. Close Forza Horizon 6.
-2. Download the ([DLL](https://github.com/MattsMindTTV/FH6-Cam-Tool/releases/download/V.3/xinput1_3.dll))
+2. Download the [DLL](https://github.com/MattsMindTTV/FH6-Cam-Tool/releases/download/V.3/xinput1_3.dll)
 3. Copy `xinput1_3.dll` into the game folder (the folder that contains
    `forzahorizon6.exe`).
 4. Launch the game from Steam.
@@ -20,7 +20,7 @@ That's the whole install.
 
 This file creates MediaPC\Cars to store edited camera values in. If you have previously edited these values manually, this tool *should* import the edits and apply the sliders to your edits automatically. This is something that needs more testing to confirm.
 
-This mod DOES NOT allow you to change the FOV. I highly recommend downloading ([this mod](https://www.nexusmods.com/forzahorizon6/mods/206)) from Nexus, as this is what I've been using since the game has released, and i do not plan on adding FOV adjustments to this tool (unless highly requested)
+This mod DOES NOT allow you to change the FOV. I highly recommend downloading [this mod](https://www.nexusmods.com/forzahorizon6/mods/206) from Nexus, as this is what I've been using since the game has released, and i do not plan on adding FOV adjustments to this tool (unless highly requested)
 
 ## Future Improvements
 
