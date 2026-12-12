@@ -20,7 +20,7 @@ That's the whole install.
 
 This file creates MediaPC\Cars to store edited camera values in. If you have previously edited these values manually, this tool *should* import the edits and apply the sliders to your edits automatically. This is something that needs more testing to confirm.
 
-This mod DOES NOT allow you to change the FOV. I highly recommend downloading this mod (https://www.nexusmods.com/forzahorizon6/mods/206) from Nexus, as this is what I've been using since the game has released, and i do not plan on adding FOV adjustments to this tool (unless highly requested)
+This mod DOES NOT allow you to change the FOV. I highly recommend downloading ([this mod] (https://www.nexusmods.com/forzahorizon6/mods/206)) from Nexus, as this is what I've been using since the game has released, and i do not plan on adding FOV adjustments to this tool (unless highly requested)
 
 ## Future Improvements
 
