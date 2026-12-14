@@ -1,4 +1,4 @@
-// FH6 Cam Tool - in-process overlay for Forza Horizon 6.
+﻿// FH6 Cam Tool - in-process overlay for Forza Horizon 6.
 //
 // Runs INSIDE the game process, hosted by the dxgi.dll proxy loaded from the
 // game folder (no existing game files are modified):
@@ -118,7 +118,20 @@ static float            s_wantY[2]={-1e30f,-1e30f},
 static float            s_deltaY[2]={0,0}, s_deltaZ[2]={0,0}, s_deltaT[2]={0,0};
 static float            s_baseY[2]={0,0}, s_baseT[2]={0,0}, s_baseZ[2]={0,0};
 static float            s_lastWY[2]={0,0}, s_lastWT[2]={0,0}, s_lastWZ[2]={0,0};
-static bool             s_baseValidW[2]={false,false};  // adopted base valid (compose writer only)
+static bool             s_baseValidW[2][3]={};  // adopted base valid per field [variant][Y,Z,T] (compose writer only)
+// All temporary probe/sampling diagnostics were removed: the field values
+// are correct per variant; the trust issue was that we WROTE config-derived
+// numbers over the game's own per-car rest even at zero sliders.
+// NOTE: variant-switch glide experiments (corridor seeding, unconditional
+// spring-follow, init adoption) were reverted after measurement: with
+// writes suppressed, the cfg fields change ONCE at activation (init
+// burst) and then sit static - the transit lives in the game's internal
+// pose/transition system, whose snapshot is not reachable from the
+// fields (same infeasibility as the driver-view switch flash). Seeding
+// from the live field therefore only adopts burst transients (measured:
+// T stuck at 0.28423 vs target 0.06144, Z garbage 311208.9 adopted).
+// Activation seeding is snap-to-stock below; edited-arrival snap is the
+// internal transition landing, inherent like the driver flash.
 // No timed write suspensions anywhere in the chase path: writes are gated
 // by validity events (config object discovered+validated, baseline captured
 // for this car, wants armed), never by timers, so edits land on the very
@@ -824,9 +837,10 @@ static void ChaseApplyTilt()
     // (visible jump) until this loop next ran.
     for (int s = 0; s < 2; s++)
         if (s_cfgObj[s]) ChaseApplyCore(s, s_cfgObj[s], false);
-    // Vtable experiment disabled: it crashes during car unload. We are now
-    // tracing the game's activation-time store to +0x5cc to fix its DATA source.
-    // ChaseEnsureVtable();
+    // Chase vtable patching is DISABLED (proven fatal: thunk scan patched
+    // 16 unrelated vtables - the pattern matches generic getter thunks -
+    // and HookSlot60 misdispatched -> 0xc0000005, 2026-12-13). Do not
+    // re-enable ProxyPatchChaseThunks/ProxyPatchChaseVtable from here.
 }
 
 // --- SINGLE WRITER ----------------------------------------------------------
@@ -842,13 +856,27 @@ static void ChaseApplyTilt()
 // rejected rather than adopted as a new base - adopting it ratcheted T
 // every switch.
 static inline void ChaseComposeField(volatile float* f, float delta, float& base,
-                                     float& lastW, bool& valid, float adoptMax)
+                                     float& lastW, bool& valid, float adoptMax,
+                                     float stock, float siblingWant)
 {
     float cur = *f;
-    if (!valid) { base = cur; valid = true; }
-    else if (cur != lastW && fabsf(cur - lastW) <= adoptMax) { base = cur; }
+    // Seed from this variant's config-derived stock, NEVER from the live
+    // field: at first activation (or after a car change) the game carries
+    // the OUTGOING variant's spring value into the incoming variant's
+    // field (measured: High Y read Low's 0.07343, not its -0.16751), and
+    // seeding from cur made High inherit Low's position.
+    if (!valid) { base = stock; valid = true; }
+    // Thresholded adoption of the game's own spring writes, with a sibling
+    // guard: a value sitting closer to the OTHER variant's expected field
+    // position than to our last write is the game's activation copy of the
+    // sibling, not this variant's spring - reject it and overwrite with
+    // our own target below. (Z stock differs by only 0.05 between variants
+    // while its adoptMax is 0.25, so the threshold alone cannot reject it.)
+    else if (cur != lastW && fabsf(cur - lastW) <= adoptMax &&
+             fabsf(cur - siblingWant) > fabsf(cur - lastW)) { base = cur; }
     float target = base + delta;
-    if (cur != target) { *f = target; lastW = target; }
+    if (cur != target) *f = target;
+    lastW = target;
 }
 
 static void ChaseComposeWriteVariant(int s, uintptr_t obj)
@@ -856,10 +884,13 @@ static void ChaseComposeWriteVariant(int s, uintptr_t obj)
     if (s < 0 || s > 1 || !obj || !s_baselineValid[s]) return;
     if (g_chaseVtable[s] && *(volatile uintptr_t*)obj != g_chaseVtable[s]) return;
     ChaseApplyCore(s, obj, true);
-    bool& valid = s_baseValidW[s];
-    ChaseComposeField((volatile float*)(obj + kChaseFldY), s_deltaY[s], s_baseY[s], s_lastWY[s], valid, 0.05f);
-    ChaseComposeField((volatile float*)(obj + kChaseFldZ), s_deltaZ[s], s_baseZ[s], s_lastWZ[s], valid, 0.25f);
-    ChaseComposeField((volatile float*)(obj + kChaseFldT), s_deltaT[s], s_baseT[s], s_lastWT[s], valid, 0.05f);
+    const int o = 1 - s;
+    const float sibY = s_chaseReady[o] ? s_stockY[o] + s_deltaY[o] : 1e30f;
+    const float sibZ = s_chaseReady[o] ? s_stockZ[o] + s_deltaZ[o] : 1e30f;
+    const float sibT = s_chaseReady[o] ? s_stockT[o] + s_deltaT[o] : 1e30f;
+    ChaseComposeField((volatile float*)(obj + kChaseFldY), s_deltaY[s], s_baseY[s], s_lastWY[s], s_baseValidW[s][0], 0.05f, s_stockY[s], sibY);
+    ChaseComposeField((volatile float*)(obj + kChaseFldZ), s_deltaZ[s], s_baseZ[s], s_lastWZ[s], s_baseValidW[s][1], 0.25f, s_stockZ[s], sibZ);
+    ChaseComposeField((volatile float*)(obj + kChaseFldT), s_deltaT[s], s_baseT[s], s_lastWT[s], s_baseValidW[s][2], 0.05f, s_stockT[s], sibT);
     s_wantY[s] = s_baseY[s] + s_deltaY[s];
     s_wantZ[s] = s_baseZ[s] + s_deltaZ[s];
     s_wantT[s] = s_baseT[s] + s_deltaT[s];
@@ -869,20 +900,89 @@ static void ChaseComposeWriteVariant(int s, uintptr_t obj)
 // edited (no sleeps on the edit path), sleeps 1 ms when idle. Event gates
 // live inside ChaseComposeWriteVariant (baseline valid + vtable identity).
 static volatile bool g_writerStop = false;
+// The game's own "variant in use" signal (+0x48 non-zero on the active
+// variant's config object), read fault-safely. The writer gates on this
+// rather than the panel's g_mode: g_mode lags the activation edge by a
+// watchdog poll, and during that lag the game's activation translation
+// (Low T writes -0.06710 vs rest 0.06988) renders for several frames
+// before the sleeping writer wakes - the visible entry jump.
+static int ChaseActiveVariantSafe()
+{
+    for (int k = 0; k < 2; k++)
+    {
+        if (!s_cfgObj[k]) continue;
+        uintptr_t inUse = 0;
+        if (ChaseRead((void*)(s_cfgObj[k] + 0x48), &inUse, sizeof(inUse)) && inUse)
+            return k;
+    }
+    return -1;
+}
+static bool ChaseAnyInUse() { return ChaseActiveVariantSafe() >= 0; }
+// Hot-path variant of the in-use check: direct in-process read, NO
+// ReadProcessMemory syscall. The writer thread spins at TIME_CRITICAL;
+// RPM per iteration saturated the kernel path and tanked game FPS
+// (measured on build 282A0368). Direct dereference matches the risk
+// profile of the compose writes themselves (same objects, vtable-checked
+// there), and s_cfgObj entries are heap objects validated by the watchdog.
+static int ChaseActiveVariantHot()
+{
+    for (int k = 0; k < 2; k++)
+    {
+        if (!s_cfgObj[k]) continue;
+        if (*(volatile uintptr_t*)(s_cfgObj[k] + 0x48)) return k;
+    }
+    return -1;
+}
+// (Diagnostic compose/instance finders removed: read-only probes that produced no usable render-path data. No vtable patching.)
 static DWORD WINAPI ChaseWriterThread(LPVOID)
 {
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
     while (!g_writerStop)
     {
-        // Spin only in chase views: in driver views the chase fields are not
-        // rendered, and a permanent spin core starves the game (choppiness).
-        if (!ChaseMode())
+        // Spin only while a chase variant is in use: in driver views the
+        // chase fields are not rendered, and a permanent spin core starves
+        // the game (choppiness). The in-use read wakes us at activation
+        // itself, not a watchdog poll later.
+        const int active = ChaseActiveVariantHot();
+        if (active < 0 && !ChaseMode())
         {
             Sleep(1);
             continue;
         }
-        for (int s = 0; s < 2; s++)
-            ChaseComposeWriteVariant(s, s_cfgObj[s]);
+        if (active >= 0)
+        {
+            // Write ONLY the active variant. Writing the inactive one
+            // pre-sets its fields to rest, destroying the game's spring
+            // init at activation (measured: incoming seed already at
+            // stock, Z stuck at the adopted -0.20 init) and turning the
+            // variant transit into an instant cut. The incoming variant's
+            // delta is applied by the activation seed (base = cur - delta).
+            // STOCK MEANS UNTOUCHED. If this variant has no user edits
+            // (all deltas zero), write NOTHING: the game's own per-car
+            // rest values stay exactly as shipped. Our previous behaviour
+            // forced config-derived numbers (hgt/10 etc.) onto the fields
+            // even at zero sliders, and those numbers are wrong per car -
+            // the code's own earlier note says config-derived baselines
+            // corrupt the camera. That is what made an unedited High cam
+            // render like Low. Only an edited variant is ever written.
+            const bool edited = fabsf(s_deltaY[active]) >= 1e-6f ||
+                                fabsf(s_deltaZ[active]) >= 1e-6f ||
+                                fabsf(s_deltaT[active]) >= 1e-6f;
+            if (edited && s_cfgObj[active])
+                ChaseComposeWriteVariant(active, s_cfgObj[active]);
+        }
+        else
+        {
+            // Panel says chase but no variant carries the in-use flag
+            // (switch transient): hold only variants that have edits.
+            for (int s = 0; s < 2; s++)
+            {
+                const bool e = fabsf(s_deltaY[s]) >= 1e-6f ||
+                               fabsf(s_deltaZ[s]) >= 1e-6f ||
+                               fabsf(s_deltaT[s]) >= 1e-6f;
+                if (e && s_cfgObj[s]) ChaseComposeWriteVariant(s, s_cfgObj[s]);
+            }
+        }
         _mm_pause();
     }
     return 0;
@@ -921,7 +1021,8 @@ void OverlayChaseWriteConfig(void* cfg)
 // (ChaseLerpWrite removed with the lerp detour: code patches and DR
 // breakpoints on game threads are detected and the process is killed -
 // proven with bare-jmp, 16-byte patch, and touch-nothing handler variants.
-// Chase transitions are handled by the spin writer holding both variants.)
+// Chase transitions are handled by the spin writer following the game's
+// spring transit on the active variant only.)
 
 // Called from the vtable hook BEFORE the game composes a chase camera, so the
 // first frame already shows the edited position (no jump). No game FILE write.
@@ -930,14 +1031,19 @@ void OverlayChasePreCompose(void* cam, const char* mode)
     (void)cam;
     (void)mode;
     // The composing chase camera's fields are written by the game at rebind.
-    // We can't tell which variant from `cam` (cfg+0x48 isn't the compose object),
-    // so apply BOTH variants via the single compose writer. The inactive one
-    // is harmless (unused until activated); the active one gets its edited
-    // position before compose reads it -> instant, no jump. The writer itself
-    // keeps the hot path minimal: delta math + raw field writes only, no
-    // file IO, no SLog, vtable identity re-checked before touching memory.
+    // Write only the variant carrying the in-use flag (fallback: both when
+    // the flag is momentarily unreadable). Writing the inactive variant
+    // pre-sets its fields to rest and destroys its spring init at the next
+    // switch (see ChaseWriterThread). The writer itself keeps the hot path
+    // minimal: delta math + raw field writes only, no file IO, no SLog,
+    // vtable identity re-checked before touching memory.
     for (int s = 0; s < 2; s++)
-        ChaseComposeWriteVariant(s, s_cfgObj[s]);
+    {
+        const bool e = fabsf(s_deltaY[s]) >= 1e-6f ||
+                       fabsf(s_deltaZ[s]) >= 1e-6f ||
+                       fabsf(s_deltaT[s]) >= 1e-6f;
+        if (e && s_cfgObj[s]) ChaseComposeWriteVariant(s, s_cfgObj[s]);
+    }
 }
 
 // Restore the active chase camera's fields to this car's captured baseline.
@@ -953,18 +1059,17 @@ static void ChaseRestoreBaseline(int s)
     volatile float* fy = (volatile float*)(obj + kChaseFldY);
     volatile float* fz = (volatile float*)(obj + kChaseFldZ);
     volatile float* ft = (volatile float*)(obj + kChaseFldT);
-    *fy = s_stockY[s];
-    *fz = s_stockZ[s];
-    *ft = s_stockT[s];
-    s_wantY[s] = s_stockY[s]; s_wantZ[s] = s_stockZ[s]; s_wantT[s] = s_stockT[s];
-    // Also reset the delta-hold base to stock: the hold adopts spring writes
-    // while driving, so its base drifts away from stock - restoring the
-    // fields alone would be undone by the next hold tick writing base+0.
-    s_baseY[s] = s_stockY[s]; s_baseZ[s] = s_stockZ[s]; s_baseT[s] = s_stockT[s];
-    s_lastWY[s] = s_stockY[s]; s_lastWZ[s] = s_stockZ[s]; s_lastWT[s] = s_stockT[s];
-    s_baseValidW[s] = true;
-    SLog("chase ZERO restored baseline[%d]: Y=%.5f Z=%.5f T=%.5f\n",
-         s, s_stockY[s], s_stockZ[s], s_stockT[s]);
+    // Restore the LIVE rest base captured at this car's activation - the
+    // game's actual per-car values. NOT the config-derived stock
+    // (hgt/10 drifts per car and renders High like Low).
+    *fy = s_baseY[s];
+    *fz = s_baseZ[s];
+    *ft = s_baseT[s];
+    s_wantY[s] = s_baseY[s]; s_wantZ[s] = s_baseZ[s]; s_wantT[s] = s_baseT[s];
+    s_lastWY[s] = s_baseY[s]; s_lastWZ[s] = s_baseZ[s]; s_lastWT[s] = s_baseT[s];
+    s_baseValidW[s][0] = s_baseValidW[s][1] = s_baseValidW[s][2] = true;
+    SLog("chase ZERO restored live rest[%d]: Y=%.5f Z=%.5f T=%.5f\n",
+         s, (double)s_baseY[s], (double)s_baseZ[s], (double)s_baseT[s]);
 }
 
 // Deterministic baseline straight from the game's own config block
@@ -2283,7 +2388,7 @@ struct WinSearch { DWORD pid; HWND hwnd; };
 static bool IsClassAllowed(const wchar_t* cls)
 {
     // ForzaFullscreenShadeWindow is an internal fullscreen shade window, not the
-    // real render window ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â skip it. Everything else visible with a sane size is fine.
+    // real render window ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â skip it. Everything else visible with a sane size is fine.
     return _wcsicmp(cls, L"ForzaFullscreenShadeWindow") != 0;
 }
 static BOOL CALLBACK EnumWindowsCb(HWND hwnd, LPARAM lp)
@@ -2868,13 +2973,12 @@ static DWORD WINAPI WatchdogThread(LPVOID)
             // Variant activation edge - including transitions THROUGH driver
             // views (cv clears to 0 there, so a prev-active-variant check
             // inside `if (cv)` never re-fires for Low->Driver->Low cycles).
-            // Reset the incoming variant's delta hold to the deterministic
-            // config baseline and pause base adoption while the game's
-            // activation translation lands. Without this the hold adopts
-            // the translated field as its base and T ratchets by
-            // (deltaT-deltaY) on every entry (measured Low +0.22755,
-            // High +0.10102 per switch). Compose-path wants are absolute
-            // (stock+delta) during the suspend window.
+            // Seed the incoming variant's delta hold for the game's
+            // spring transit (glide seeding below). The corridor/approach
+            // criteria keep the activation translation out: without them
+            // the hold adopts the translated field as its base and T
+            // ratchets by (deltaT-deltaY) on every entry (measured Low
+            // +0.22755, High +0.10102 per switch).
             {
                 static int s_lastCvSeen = 0;
                 if (cv != s_lastCvSeen)
@@ -2886,15 +2990,43 @@ static DWORD WINAPI WatchdogThread(LPVOID)
                         const int s = cv - 1;
                         if (s_baselineValid[s])
                         {
-                            s_baseY[s] = s_stockY[s];
-                            s_baseZ[s] = s_stockZ[s];
-                            s_baseT[s] = s_stockT[s];
-                            s_lastWY[s] = s_stockY[s] + s_deltaY[s];
-                            s_lastWZ[s] = s_stockZ[s] + s_deltaZ[s];
-                            s_lastWT[s] = s_stockT[s] + s_deltaT[s];
-                            s_baseValidW[s] = true;
-                            SLog("chase: activation hold reset[%d] (cv %d->%d) base=stock delta=(%.5f,%.5f,%.5f)\n",
-                                 s, prevCv, cv, (double)s_deltaY[s], (double)s_deltaZ[s], (double)s_deltaT[s]);
+                            // Snap-seed to config stock (see glide note at
+                            // the s_baseValidW declarations): the live field
+                            // at this point holds only the game's activation
+                            // burst (transients/garbage), and seeding from
+                            // it lands the variant at a random transient
+                            // pose. Stock seeding also keeps the activation
+                            // translation out of the base (the T ratchet).
+                            // The edited-arrival snap is the internal
+                            // transition system landing - inherent, same
+                            // infeasibility as the driver-view flash.
+                            if (s_cfgObj[s]) ChaseApplyCore(s, s_cfgObj[s], true);
+                            // Rebase the hold onto the live value, not the
+                            // config block: the game's per-car rest is the
+                            // only truth (config-derived hgt/10 drifts per
+                            // car and is what corrupted unedited High).
+                            float liveY = 0, liveZ = 0, liveT = 0;
+                            bool liveOk = s_cfgObj[s] &&
+                                ChaseRead((void*)(s_cfgObj[s] + kChaseFldY), &liveY, sizeof(liveY)) &&
+                                ChaseRead((void*)(s_cfgObj[s] + kChaseFldZ), &liveZ, sizeof(liveZ)) &&
+                                ChaseRead((void*)(s_cfgObj[s] + kChaseFldT), &liveT, sizeof(liveT)) &&
+                                std::isfinite(liveY) && std::isfinite(liveZ) && std::isfinite(liveT) &&
+                                fabsf(liveY) < 100.0f && fabsf(liveZ) < 100.0f && fabsf(liveT) < 100.0f;
+                            s_baseY[s] = liveOk ? liveY : s_stockY[s];
+                            s_baseZ[s] = liveOk ? liveZ : s_stockZ[s];
+                            s_baseT[s] = liveOk ? liveT : s_stockT[s];
+                            s_lastWY[s] = s_baseY[s] + s_deltaY[s];
+                            s_lastWZ[s] = s_baseZ[s] + s_deltaZ[s];
+                            s_lastWT[s] = s_baseT[s] + s_deltaT[s];
+                            s_baseValidW[s][0] = s_baseValidW[s][1] = s_baseValidW[s][2] = true;
+                            const bool actEdited = fabsf(s_deltaY[s]) >= 1e-6f ||
+                                                   fabsf(s_deltaZ[s]) >= 1e-6f ||
+                                                   fabsf(s_deltaT[s]) >= 1e-6f;
+                            SLog("chase: activation hold[%d] (cv %d->%d) base=%s live=(%.5f,%.5f,%.5f) delta=(%.5f,%.5f,%.5f)\n",
+                                 s, prevCv, cv, liveOk ? "live" : "config", (double)s_baseY[s], (double)s_baseZ[s], (double)s_baseT[s],
+                                 (double)s_deltaY[s], (double)s_deltaZ[s], (double)s_deltaT[s]);
+                            // Unedited: leave the fields alone entirely.
+                            if (actEdited && s_cfgObj[s]) ChaseComposeWriteVariant(s, s_cfgObj[s]);
                         }
                         else
                         {
@@ -2965,7 +3097,7 @@ static DWORD WINAPI WatchdogThread(LPVOID)
                             // outgoing car's fields must never be adopted as
                             // the new car's base. Writes stay gated until the
                             // new baseline is captured (below / live fallback).
-                            s_baseValidW[si] = false;
+                            s_baseValidW[si][0] = s_baseValidW[si][1] = s_baseValidW[si][2] = false;
                             s_deltaY[si] = s_deltaZ[si] = s_deltaT[si] = 0.0f;
                         }
                         // Drop the old car's baseline before loading this car's
