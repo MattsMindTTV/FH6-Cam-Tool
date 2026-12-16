@@ -22,6 +22,10 @@ This file creates MediaPC\Cars to store edited camera values in. If you have pre
 
 This mod DOES NOT allow you to change the FOV. I highly recommend downloading [this mod](https://www.nexusmods.com/forzahorizon6/mods/206) from Nexus, as this is what I've been using since the game has released, and i do not plan on adding FOV adjustments to this tool (unless highly requested)
 
+## Microsoft Store Install
+
+If you bought the game through the Microsoft Store/Xbox, you can still use the file if you change the name to "dxgi.dll". This would just be the name by default, but Anti-Virus is really aggressive about it
+
 ## Future Improvements
 
 I'd really like to eventually add a way to adjust the screen shake amount, and allow users to move the overlay around on screen. I'm open to more suggestions on what to add. Create an 'issue' if you'd like something added.
