@@ -1415,7 +1415,21 @@ static bool CameraCarId(char* out, size_t cap)
     struct Node { void* addr; int depth; };
     Node queue[2048]; int qh = 0, qt = 0;
     queue[qt++] = { cam, 0 };
-    std::set<uintptr_t> seen;
+    // Fixed open-addressed hash set instead of std::set: the old set did a
+    // heap allocation per visited node. On a failed scan (up to 2048 nodes,
+    // 5x/s in menus/garage) that churned the allocator and cost real frames.
+    enum { kSeenCap = 4096 };
+    uintptr_t seenKeys[kSeenCap] = {};
+    auto seenInsert = [&seenKeys](uintptr_t key) -> bool {
+        size_t h = (size_t)((key >> 4) * 11400714819323198485ull >> (64 - 12));
+        for (size_t i = 0; i < (size_t)kSeenCap; i++)
+        {
+            uintptr_t& slot = seenKeys[(h + i) & (kSeenCap - 1)];
+            if (slot == key) return false;
+            if (slot == 0) { slot = key; return true; }
+        }
+        return false;
+    };
     unsigned char obj[0x800];
     unsigned char blob[0x200];
 
@@ -1430,8 +1444,7 @@ static bool CameraCarId(char* out, size_t cap)
         Node n = queue[qh++];
         if (n.depth > 4) continue;
         uintptr_t base = (uintptr_t)n.addr;
-        if (seen.count(base)) continue;
-        seen.insert(base);
+        if (!seenInsert(base)) continue;
         if (!ReadProcessMemory(GetCurrentProcess(), (void*)base, obj, sizeof(obj), nullptr))
             continue;
 
@@ -1649,6 +1662,12 @@ static DWORD WINAPI ScanWorker(LPVOID)
                         s_carGen.fetch_add(1, std::memory_order_release);
                         SLog("scanner: camera car -> %s\n", cid);
                     }
+                }
+                else
+                {
+                    // Failed BFS is expensive (up to 2048 nodes x 2 KB reads
+                    // + byte scans). Retry ~1 s later instead of 5x/s.
+                    s_lastCameraCarCheck += 800;
                 }
             }
         }

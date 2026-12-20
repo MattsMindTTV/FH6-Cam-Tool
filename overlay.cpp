@@ -934,56 +934,56 @@ static int ChaseActiveVariantHot()
     return -1;
 }
 // (Diagnostic compose/instance finders removed: read-only probes that produced no usable render-path data. No vtable patching.)
+static inline bool ChaseAnyVariantEdited()
+{
+    for (int s = 0; s < 2; s++)
+        if (fabsf(s_deltaY[s]) >= 1e-6f || fabsf(s_deltaZ[s]) >= 1e-6f ||
+            fabsf(s_deltaT[s]) >= 1e-6f)
+            return true;
+    return false;
+}
 static DWORD WINAPI ChaseWriterThread(LPVOID)
 {
-    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+    // 1 ms POLL, NOT A SPIN. Measurements (log watch + thread CPU) show
+    // the game only writes the chase fields in its activation burst - not
+    // continuously while driving - so holding an edit needs only a cheap
+    // poll. The old TIME_CRITICAL spin burned a full core (measured 4.0s
+    // CPU / 4s wall) the whole time a chase view was on screen whenever a
+    // variant had saved edits, and starved the game on user PCs (reported
+    // FPS drops). 1 ms is far below a frame; the activation edge is also
+    // written synchronously by the watchdog, so first-frame edits stay
+    // instant. When nothing is edited the loop does six float compares and
+    // sleeps - effectively zero CPU.
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
     while (!g_writerStop)
     {
-        // Spin only while a chase variant is in use: in driver views the
-        // chase fields are not rendered, and a permanent spin core starves
-        // the game (choppiness). The in-use read wakes us at activation
-        // itself, not a watchdog poll later.
-        const int active = ChaseActiveVariantHot();
-        if (active < 0 && !ChaseMode())
+        if (ChaseAnyVariantEdited())
         {
-            Sleep(1);
-            continue;
-        }
-        if (active >= 0)
-        {
-            // Write ONLY the active variant. Writing the inactive one
-            // pre-sets its fields to rest, destroying the game's spring
-            // init at activation (measured: incoming seed already at
-            // stock, Z stuck at the adopted -0.20 init) and turning the
-            // variant transit into an instant cut. The incoming variant's
-            // delta is applied by the activation seed (base = cur - delta).
-            // STOCK MEANS UNTOUCHED. If this variant has no user edits
-            // (all deltas zero), write NOTHING: the game's own per-car
-            // rest values stay exactly as shipped. Our previous behaviour
-            // forced config-derived numbers (hgt/10 etc.) onto the fields
-            // even at zero sliders, and those numbers are wrong per car -
-            // the code's own earlier note says config-derived baselines
-            // corrupt the camera. That is what made an unedited High cam
-            // render like Low. Only an edited variant is ever written.
-            const bool edited = fabsf(s_deltaY[active]) >= 1e-6f ||
-                                fabsf(s_deltaZ[active]) >= 1e-6f ||
-                                fabsf(s_deltaT[active]) >= 1e-6f;
-            if (edited && s_cfgObj[active])
-                ChaseComposeWriteVariant(active, s_cfgObj[active]);
-        }
-        else
-        {
-            // Panel says chase but no variant carries the in-use flag
-            // (switch transient): hold only variants that have edits.
-            for (int s = 0; s < 2; s++)
+            const int active = ChaseActiveVariantHot();
+            if (active >= 0)
             {
-                const bool e = fabsf(s_deltaY[s]) >= 1e-6f ||
-                               fabsf(s_deltaZ[s]) >= 1e-6f ||
-                               fabsf(s_deltaT[s]) >= 1e-6f;
-                if (e && s_cfgObj[s]) ChaseComposeWriteVariant(s, s_cfgObj[s]);
+                // Write ONLY the active variant. Writing the inactive one
+                // pre-sets its fields to rest, destroying the game's spring
+                // init at activation and turning the variant transit into
+                // an instant cut. STOCK MEANS UNTOUCHED: an unedited
+                // variant is never written at all.
+                if (s_cfgObj[active])
+                    ChaseComposeWriteVariant(active, s_cfgObj[active]);
+            }
+            else if (ChaseMode())
+            {
+                // Panel says chase but no variant carries the in-use flag
+                // (switch transient): hold only variants that have edits.
+                for (int s = 0; s < 2; s++)
+                {
+                    const bool e = fabsf(s_deltaY[s]) >= 1e-6f ||
+                                   fabsf(s_deltaZ[s]) >= 1e-6f ||
+                                   fabsf(s_deltaT[s]) >= 1e-6f;
+                    if (e && s_cfgObj[s]) ChaseComposeWriteVariant(s, s_cfgObj[s]);
+                }
             }
         }
-        _mm_pause();
+        Sleep(1);
     }
     return 0;
 }
@@ -2449,11 +2449,25 @@ static void PositionPanel()
     UINT flags = SWP_NOACTIVATE;
     if (g_overlayOn) flags |= SWP_SHOWWINDOW; else flags |= SWP_HIDEWINDOW;
 
+    // Cache the last applied placement: the watchdog calls this every 2nd
+    // tick (~32 ms). Issuing SetWindowPos unconditionally on a layered
+    // topmost window forced DWM z-order/position work 30x/s for the whole
+    // session (watchdog thread measured ~30% of a core). Only call Win32
+    // when something actually changed.
+    struct PanelPlacement { HWND after; int x, y, w, h; UINT flags; bool valid; bool topmost; };
+    static PanelPlacement s_placed = { nullptr, 0, 0, 0, 0, 0, false, false };
+
     // Game not visible / minimized -> hide.
     if (!g_gameHwnd || IsIconic(g_gameHwnd))
     {
-        SetWindowPos(g_panel, HWND_NOTOPMOST, 0, 0, W, H,
-                     SWP_NOACTIVATE | SWP_HIDEWINDOW | SWP_NOMOVE);
+        if (!s_placed.valid || s_placed.topmost ||
+            s_placed.after != HWND_NOTOPMOST || (s_placed.flags & SWP_HIDEWINDOW) == 0)
+        {
+            SetWindowPos(g_panel, HWND_NOTOPMOST, 0, 0, W, H,
+                         SWP_NOACTIVATE | SWP_HIDEWINDOW | SWP_NOMOVE);
+            s_placed = { HWND_NOTOPMOST, 0, 0, W, H,
+                         SWP_NOACTIVATE | SWP_HIDEWINDOW | SWP_NOMOVE, true, false };
+        }
         return;
     }
 
@@ -2477,25 +2491,35 @@ static void PositionPanel()
     //                       leapfrogging the browser each tick.)
     // Making the game foreground again restores the panel above the game
     // within one watchdog tick (~32 ms).
-    static bool s_panelTopmost = false;
     const HWND fg = GetForegroundWindow();
     GetWindowRect(g_gameHwnd, &rc);
-    int margin = 18;
+    const int margin = 18;
+    const int px = rc.right - W - margin, py = rc.top + margin;
     if (fg == g_gameHwnd)
     {
-        s_panelTopmost = true;
-        SetWindowPos(g_panel, HWND_TOPMOST, rc.right - W - margin, rc.top + margin, W, H, flags);
+        const bool same = s_placed.valid && s_placed.topmost && s_placed.after == HWND_TOPMOST &&
+                          s_placed.x == px && s_placed.y == py && s_placed.w == W && s_placed.h == H &&
+                          s_placed.flags == flags;
+        if (!same)
+        {
+            SetWindowPos(g_panel, HWND_TOPMOST, px, py, W, H, flags);
+            s_placed = { HWND_TOPMOST, px, py, W, H, flags, true, true };
+        }
     }
     else
     {
-        if (s_panelTopmost)
+        const HWND after = fg ? fg : g_gameHwnd;
+        const bool same = s_placed.valid && !s_placed.topmost && s_placed.after == after &&
+                          s_placed.x == px && s_placed.y == py && s_placed.w == W && s_placed.h == H &&
+                          s_placed.flags == flags;
+        if (!same)
         {
-            s_panelTopmost = false;
-            SetWindowPos(g_panel, HWND_NOTOPMOST, 0, 0, W, H,
-                         SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE);
+            if (s_placed.topmost)
+                SetWindowPos(g_panel, HWND_NOTOPMOST, 0, 0, W, H,
+                             SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE);
+            SetWindowPos(g_panel, after, px, py, W, H, flags);
+            s_placed = { after, px, py, W, H, flags, true, false };
         }
-        SetWindowPos(g_panel, fg ? fg : g_gameHwnd,
-                     rc.right - W - margin, rc.top + margin, W, H, flags);
     }
 }
 
@@ -3012,9 +3036,22 @@ static DWORD WINAPI WatchdogThread(LPVOID)
                                 ChaseRead((void*)(s_cfgObj[s] + kChaseFldT), &liveT, sizeof(liveT)) &&
                                 std::isfinite(liveY) && std::isfinite(liveZ) && std::isfinite(liveT) &&
                                 fabsf(liveY) < 100.0f && fabsf(liveZ) < 100.0f && fabsf(liveT) < 100.0f;
-                            s_baseY[s] = liveOk ? liveY : s_stockY[s];
-                            s_baseZ[s] = liveOk ? liveZ : s_stockZ[s];
-                            s_baseT[s] = liveOk ? liveT : s_stockT[s];
+                            // If the field still holds OUR last held write
+                            // (base+delta), the live value already includes
+                            // delta. Using it raw as the new base and then
+                            // writing base+delta again ratcheted the camera
+                            // away from the car by delta on every entry
+                            // (measured: High Y 0.94678 -> 1.03249 -> 1.11820,
+                            // increment == deltaY). Recover the rest value
+                            // by subtracting delta for fields that still hold
+                            // our write; fields the game re-seeded use the
+                            // game's value directly.
+                            const bool heldY = liveOk && fabsf(liveY - s_lastWY[s]) < 1e-4f;
+                            const bool heldZ = liveOk && fabsf(liveZ - s_lastWZ[s]) < 1e-4f;
+                            const bool heldT = liveOk && fabsf(liveT - s_lastWT[s]) < 1e-4f;
+                            s_baseY[s] = liveOk ? (heldY ? liveY - s_deltaY[s] : liveY) : s_stockY[s];
+                            s_baseZ[s] = liveOk ? (heldZ ? liveZ - s_deltaZ[s] : liveZ) : s_stockZ[s];
+                            s_baseT[s] = liveOk ? (heldT ? liveT - s_deltaT[s] : liveT) : s_stockT[s];
                             s_lastWY[s] = s_baseY[s] + s_deltaY[s];
                             s_lastWZ[s] = s_baseZ[s] + s_deltaZ[s];
                             s_lastWT[s] = s_baseT[s] + s_deltaT[s];
