@@ -9,7 +9,7 @@ In-game camera overlay for Forza Horizon 6 (Steam / PC).
 ## Install
 
 1. Close Forza Horizon 6.
-2. Download the [DLL](https://github.com/MattsMindTTV/FH6-Cam-Tool/releases/download/v.5/xinput1_3.dll)
+2. Download the [DLL](https://github.com/MattsMindTTV/FH6-Cam-Tool/releases/download/v.6/xinput1_3.dll)
 3. Copy `xinput1_3.dll` into the game folder (the folder that contains `forzahorizon6.exe`).
 4. Launch the game from Steam.
 
