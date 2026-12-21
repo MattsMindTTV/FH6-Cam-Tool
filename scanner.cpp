@@ -32,6 +32,7 @@ static constexpr uint32_t kOffDriverTag = 0x610;  // the camera class name ("Dri
 static void EnsureSetLock();   // defined later in this file
 static void MemScanStep();     // defined later in this file
 static void MemUpdateCar();    // defined later in this file
+static const char* LooseOverrideExact(uint32_t bits, float anchorY, float anchorZ);
 // Current-car memory scanner state (defined below, before ScanWorker):
 static std::set<uintptr_t>   s_memPtrCands;   // candidate pointer addresses
 static std::string           s_memCar;        // memory-detected current car
@@ -43,6 +44,7 @@ static bool                  s_memScanComplete = false;     // set when full mem
 static bool                  s_memInitialCarSet = false;    // initial car established
 
 std::atomic<bool> g_toolReady{ false };
+extern bool g_overlayOn;
 
 static FILE* s_log = nullptr;
 bool ScannerLogReady() { return s_log != nullptr; }
@@ -284,6 +286,15 @@ static const char* ResolveCar(uint32_t bits, float anchorY, float anchorZ, bool*
         return ex->second.c_str();
     }
 
+    // A car whose baked XML override the game has loaded carries that XML's
+    // own seat values - exact X bits plus shifted Y/Z. A unique exact match
+    // there outranks the stock table, whose Y/Z scoring the bake throws off.
+    if (const char* loose = LooseOverrideExact(bits, anchorY, anchorZ))
+    {
+        if (certain) *certain = true;
+        return loose;
+    }
+
     auto it = s_seatXCands.find(bits);
     if (it == s_seatXCands.end() || it->second.empty())
         return nullptr;
@@ -423,10 +434,32 @@ bool ScannerEnsureMediappcCarsDir()
 // --- loose XML overrides (mediapc\Cars\<CAR>\Locators.xml) ---
 const char* ScannerLooseOverride(uint32_t bits, float anchorX);
 
-static std::map<uint32_t, std::string> s_looseCache;
+// A seat anchor seen in a loose override XML. `ambiguous` is set when two
+// different cars claim the exact same X bits - such an entry can never name a
+// car on its own.
+struct LooseCand { std::string car; float y = 0, z = 0; bool ambiguous = false; };
+static std::map<uint32_t, LooseCand> s_looseCache;
 static bool s_looseScanned = false;
 static DWORD s_looseScanTick = 0;
 static constexpr DWORD kLooseRescanMs = 5000;
+
+// Exact lookup in the loose-override data: the camera anchor carries the XML's
+// own seat values (stock + bake), so a unique match on X bits AND Y/Z is the
+// car whose baked override the game has loaded. Returns null if the X is
+// ambiguous (two cars share it) or no override matches.
+static void RescanLooseOverrides();
+static const char* LooseOverrideExact(uint32_t bits, float anchorY, float anchorZ)
+{
+    DWORD now = GetTickCount();
+    if (!s_looseScanned || (now - s_looseScanTick) > kLooseRescanMs)
+        RescanLooseOverrides();
+    auto it = s_looseCache.find(bits);
+    if (it == s_looseCache.end()) return nullptr;
+    if (it->second.ambiguous) return nullptr;
+    if (fabsf(anchorY - it->second.y) > 0.02f || fabsf(anchorZ - it->second.z) > 0.02f)
+        return nullptr;
+    return it->second.car.c_str();
+}
 
 static void RescanLooseOverrides()
 {
@@ -513,13 +546,23 @@ static void RescanLooseOverrides()
             findVal2("carLocator_seatCamRF", "value._42=\"", rfy) &&
             findVal2("carLocator_seatCamRF", "value._43=\"", rfz))
         {
-            s_looseCache[FloatBits(lfx)] = car;
-            s_looseCache[FloatBits(rfx)] = car;
+            auto addLoose = [&](float x, float y, float z) {
+                const uint32_t key = FloatBits(x);
+                auto itc = s_looseCache.find(key);
+                if (itc == s_looseCache.end())
+                {
+                    LooseCand c;
+                    c.car = car; c.y = y; c.z = z;
+                    s_looseCache[key] = c;
+                }
+                else if (itc->second.car != car)
+                {
+                    itc->second.ambiguous = true;
+                }
+            };
+            addLoose(lfx, lfy, lfz);
+            addLoose(rfx, rfy, rfz);
             found++;
-
-        }
-        else
-        {
         }
     } while (FindNextFileA(h, &fd));
     FindClose(h);
@@ -538,7 +581,8 @@ const char* ScannerLooseOverride(uint32_t bits, float /*anchorX*/)
     if (!s_looseScanned || (now - s_looseScanTick) > kLooseRescanMs)
         RescanLooseOverrides();
     auto it = s_looseCache.find(bits);
-    return (it != s_looseCache.end()) ? it->second.c_str() : nullptr;
+    if (it == s_looseCache.end() || it->second.ambiguous) return nullptr;
+    return it->second.car.c_str();
 }
 
 // --- shared camera pointer (written by the hook every frame) ---
@@ -589,6 +633,12 @@ static bool       s_loadedBakeValid = false;
 // this - not the settings baked record - so its absolute target equals the
 // hook's target whether the table was stock or APPLY-edited at car load.
 static float      s_modeBakeLoaded[8][3] = {};
+// Bind-capture cache for s_loadedBake: the bake in memory belongs to the
+// camera object that bound last, not to whatever the XML says NOW (APPLY
+// rewrites the file while the game keeps the old bake until the car reloads).
+static void*      s_bakeCapObj = nullptr;
+static char       s_bakeCapCar[64] = {0};
+static char       s_bakeCapMode[32] = {0};
 static float      s_vecDeltaSeat[3] = {0,0,0};   // holder's last written seat vec delta
 static CRITICAL_SECTION s_modeLock;
 static bool       s_modeLockReady = false;
@@ -700,6 +750,243 @@ static int ModeIndex(const char* name)
 }
 
 // ---------------------------------------------------------------------------
+// Per-car camera base table (driver entries)
+// ---------------------------------------------------------------------------
+// The game's per-car camera base table also holds the driver-camera bases:
+//   +0x2C  Hood    (x,y,z)
+//   +0x3C  Cockpit (x,y,z)
+//   +0x48  Dash    (x,y,z)
+// The overlay locates this table once per car; we patch these entries to the
+// edited absolute values so the game's own camera activation starts edited
+// (no stock->edited jump) and prime the matching ModeState so the first
+// compose does not treat the patched value as a new stock base.
+struct DriverTableSlot { const char* mode; int floatIndex; };
+static const DriverTableSlot kDriverTableSlots[] = {
+    { "Hood",    11 },  // table + 0x2C
+    { "Cockpit", 15 },  // table + 0x3C
+    { "Dash",    18 },  // table + 0x48
+};
+static uintptr_t s_drvBaseTable = 0;
+static char      s_drvBaseCar[64] = {0};
+static char      s_drvPrimeCar[64] = {0};
+static float     s_drvTableLast[kMaxModes][3] = {};
+
+static bool DrvTableWritable(uintptr_t addr, size_t bytes)
+{
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (!VirtualQuery((void*)addr, &mbi, sizeof(mbi))) return false;
+    if (mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS))) return false;
+    if (!(mbi.Protect & (PAGE_READWRITE | PAGE_EXECUTE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_WRITECOPY)))
+        return false;
+    uintptr_t regStart = (uintptr_t)mbi.BaseAddress;
+    uintptr_t regEnd = regStart + (uintptr_t)mbi.RegionSize;
+    return addr >= regStart && addr + bytes <= regEnd;
+}
+
+// The XML bake the game will load for a mode (current locator - stock locator),
+// same basis CaptureLoadedBake uses. Zero when there is no override/locator.
+static bool GetModeXmlBake(const char* car, const char* mode, float out[3])
+{
+    out[0] = out[1] = out[2] = 0.0f;
+    char loc[64] = {0};
+    float cur[3] = {0}, stock[3] = {0};
+    if (!ScannerClassLocator(mode, loc, sizeof(loc)) || !loc[0]) return false;
+    if (!ScannerCurrentLocator(car, loc, cur) || !ScannerStockLocator(car, loc, stock))
+        return false;
+    out[0] = cur[0] - stock[0];
+    out[1] = cur[1] - stock[1];
+    out[2] = cur[2] - stock[2];
+    return true;
+}
+
+int ScannerInstallDriverBaseTable(uintptr_t table, const char* car)
+{
+    if (!table || !car || !car[0]) return 0;
+    if (!DrvTableWritable(table, 0x60))
+    {
+        SLog("driver table: address %p not writable, skipped\n", (void*)table);
+        return 0;
+    }
+    const int nSlots = (int)(sizeof(kDriverTableSlots) / sizeof(kDriverTableSlots[0]));
+    int mis[8] = { -1, -1, -1, -1, -1, -1, -1, -1 };
+    float off[8][3] = {};
+    float bake[8][3] = {};
+    for (int k = 0; k < nSlots; k++)
+    {
+        const int mi = ModeIndex(kDriverTableSlots[k].mode);
+        if (mi < 0) continue;
+        mis[k] = mi;
+        float ox = 0, oy = 0, oz = 0, tilt = 0;
+        ScannerSettingsGet(car, kDriverTableSlots[k].mode, &ox, &oy, &oz, &tilt);
+        off[k][0] = ox; off[k][1] = oy; off[k][2] = oz;
+        if (!GetModeXmlBake(car, kDriverTableSlots[k].mode, bake[k]))
+            bake[k][0] = bake[k][1] = bake[k][2] = 0.0f;
+    }
+
+    if (!s_modeLockReady)
+    {
+        InitializeCriticalSection(&s_modeLock);
+        s_modeLockReady = true;
+    }
+    EnterCriticalSection(&s_modeLock);
+
+    const bool newCar = (_stricmp(car, s_drvPrimeCar) != 0);
+    if (newCar)
+    {
+        for (int i = 0; i < s_modeCount; i++)
+        {
+            s_modes[i].obj = nullptr;
+            s_modes[i].seen = false;
+            s_modes[i].written[0] = s_modes[i].written[1] = s_modes[i].written[2] = s_modes[i].written[3] = -1e30f;
+        }
+        memset(s_drvTableLast, 0, sizeof(s_drvTableLast));
+        strcpy_s(s_drvPrimeCar, sizeof(s_drvPrimeCar), car);
+    }
+    s_drvBaseTable = table;
+    strcpy_s(s_drvBaseCar, sizeof(s_drvBaseCar), car);
+
+    int patched = 0;
+    for (int k = 0; k < nSlots; k++)
+    {
+        const int mi = mis[k];
+        if (mi < 0 || mi >= kMaxModes) continue;
+        const int fi = kDriverTableSlots[k].floatIndex;
+        volatile float* e = (volatile float*)(table + (uintptr_t)fi * 4);
+        const float T[3] = { e[0], e[1], e[2] };
+        if (!std::isfinite(T[0]) || !std::isfinite(T[1]) || !std::isfinite(T[2]) ||
+            fabsf(T[0]) > 20.0f || fabsf(T[1]) > 20.0f || fabsf(T[2]) > 20.0f)
+            continue;
+
+        ModeState& st = s_modes[mi];
+        const bool wasSeen = st.seen;
+        if (!wasSeen)
+        {
+            // Prime from the table's pre-patch value so the first compose
+            // (which will see the patched target) does not rebase to it.
+            st.base[0] = T[0]; st.base[1] = T[1]; st.base[2] = T[2]; st.base[3] = 0.0f;
+            st.seen = true;
+        }
+        float target[3] = {
+            st.base[0] + off[k][0] - bake[k][0],
+            st.base[1] + off[k][1] - bake[k][1],
+            st.base[2] + off[k][2] - bake[k][2]
+        };
+        // Align the "last written" marker with the table target so the first
+        // activation after this patch sees cur == written (no rebase).
+        st.written[0] = target[0];
+        st.written[1] = target[1];
+        st.written[2] = target[2];
+        st.written[3] = st.base[3];
+        if (e[0] != target[0]) e[0] = target[0];
+        if (e[1] != target[1]) e[1] = target[1];
+        if (e[2] != target[2]) e[2] = target[2];
+        s_drvTableLast[mi][0] = target[0];
+        s_drvTableLast[mi][1] = target[1];
+        s_drvTableLast[mi][2] = target[2];
+        patched++;
+        SLog("driver table: %s stock=(%.4f,%.4f,%.4f) off=(%.4f,%.4f,%.4f) bake=(%.4f,%.4f,%.4f) -> (%.4f,%.4f,%.4f)\n",
+             kDriverTableSlots[k].mode,
+             (double)T[0], (double)T[1], (double)T[2],
+             (double)off[k][0], (double)off[k][1], (double)off[k][2],
+             (double)bake[k][0], (double)bake[k][1], (double)bake[k][2],
+             (double)target[0], (double)target[1], (double)target[2]);
+    }
+    LeaveCriticalSection(&s_modeLock);
+    return patched;
+}
+
+void ScannerClearDriverBaseTable()
+{
+    s_drvBaseTable = 0;
+    s_drvBaseCar[0] = 0;
+}
+
+static int DriverTableSlotIndex(const char* mode)
+{
+    if (!mode) return -1;
+    for (const auto& slot : kDriverTableSlots)
+        if (_stricmp(mode, slot.mode) == 0) return slot.floatIndex;
+    return -1;
+}
+
+static bool CarHasSavedDriverEdits(const char* car)
+{
+    if (!car || !car[0]) return false;
+    for (const auto& slot : kDriverTableSlots)
+    {
+        float ox = 0, oy = 0, oz = 0, tilt = 0;
+        ScannerSettingsGet(car, slot.mode, &ox, &oy, &oz, &tilt);
+        if (fabsf(ox) + fabsf(oy) + fabsf(oz) > 1e-6f) return true;
+    }
+    return false;
+}
+
+// If a car has saved driver offsets but no chase scan has found the per-car
+// base table yet, ask overlay.cpp's scanner to locate it using this mode's
+// stock base triplet (which sits at the mode's known table slot).
+static void MaybeRequestDriverBaseTable(int mi, const char* car, const float base[3])
+{
+    if (s_drvBaseTable || mi < 0 || mi >= kMaxModes) return;
+    // Also scan for cars with chase-only saved edits: their chase table slots
+    // may be empty (game-computed rest), so the chase-triplet scan cannot find
+    // the table, while the driver signature can.
+    if (!CarHasSavedDriverEdits(car) && !OverlayChaseHasEdits()) return;
+    const int slot = DriverTableSlotIndex(s_modes[mi].name);
+    if (slot < 0) return;
+    if (!std::isfinite(base[0]) || !std::isfinite(base[1]) || !std::isfinite(base[2])) return;
+    static DWORD s_lastReq = 0;
+    static char  s_lastCar[64] = {0};
+    const DWORD now = GetTickCount();
+    if (_stricmp(car, s_lastCar) == 0 && now - s_lastReq < 5000) return;
+    strcpy_s(s_lastCar, sizeof(s_lastCar), car);
+    s_lastReq = now;
+    OverlayRequestDriverBaseTableScan(slot, base[0], base[1], base[2]);
+}
+
+// Keep the table entry in sync with the absolute value we want the camera to
+// start at. Called from WriteModeOffset while s_modeLock is held.
+static void UpdateDriverTableEntry(int mi, const char* car, const float v[3])
+{
+    if (!s_drvBaseTable || mi < 0 || mi >= kMaxModes) return;
+    if (!car || _stricmp(car, s_drvBaseCar) != 0) return;
+    int fi = -1;
+    for (const auto& slot : kDriverTableSlots)
+        if (_stricmp(s_modes[mi].name, slot.mode) == 0) { fi = slot.floatIndex; break; }
+    if (fi < 0) return;
+    const bool same = fabsf(s_drvTableLast[mi][0] - v[0]) <= 1e-6f &&
+                      fabsf(s_drvTableLast[mi][1] - v[1]) <= 1e-6f &&
+                      fabsf(s_drvTableLast[mi][2] - v[2]) <= 1e-6f;
+    if (same) return;
+    const uintptr_t addr = s_drvBaseTable + (uintptr_t)fi * 4;
+    if (!DrvTableWritable(addr, 12))
+    {
+        SLog("driver table: entry %s no longer writable, clearing\n", s_modes[mi].name);
+        s_drvBaseTable = 0;
+        s_drvBaseCar[0] = 0;
+        return;
+    }
+    volatile float* e = (volatile float*)addr;
+    const bool ok =
+        (fabsf(e[0] - s_drvTableLast[mi][0]) < 1e-3f || fabsf(e[0] - s_modes[mi].base[0]) < 1e-3f) &&
+        (fabsf(e[1] - s_drvTableLast[mi][1]) < 1e-3f || fabsf(e[1] - s_modes[mi].base[1]) < 1e-3f) &&
+        (fabsf(e[2] - s_drvTableLast[mi][2]) < 1e-3f || fabsf(e[2] - s_modes[mi].base[2]) < 1e-3f);
+    if (!ok)
+    {
+        SLog("driver table: entry %s changed unexpectedly (%.4f,%.4f,%.4f), clearing\n",
+             s_modes[mi].name, (double)e[0], (double)e[1], (double)e[2]);
+        s_drvBaseTable = 0;
+        s_drvBaseCar[0] = 0;
+        return;
+    }
+    if (e[0] != v[0]) e[0] = v[0];
+    if (e[1] != v[1]) e[1] = v[1];
+    if (e[2] != v[2]) e[2] = v[2];
+    s_drvTableLast[mi][0] = v[0];
+    s_drvTableLast[mi][1] = v[1];
+    s_drvTableLast[mi][2] = v[2];
+}
+
+// ---------------------------------------------------------------------------
 // Per (car, camera mode) settings
 // ---------------------------------------------------------------------------
 // Two halves per camera:
@@ -718,6 +1005,8 @@ struct ModeSettings
     bool  btValid = false; // false: legacy row written before tilt was baked
 };
 static std::map<std::string, ModeSettings> s_settings;   // key: "<car>\t<mode>"
+static std::atomic<unsigned long long> s_settingsGen{ 0 };
+static std::atomic<unsigned long long> s_settingsSavedGen{ 0 };
 static CRITICAL_SECTION s_setLock;
 static bool s_setLockReady = false;
 
@@ -872,7 +1161,7 @@ static void ResolveActiveCar(char* out, size_t cap, bool* incoming)
 static bool WriteModeOffset(ModeState& st, void* obj,
                              float ox, float oy, float oz,
                              float bx, float by, float bz,
-                             bool allowEarly)
+                             bool allowEarly, int mi, const char* car)
 {
     if (!obj) return false;
     float cur[4] = {0,0,0,0};
@@ -932,6 +1221,7 @@ static bool WriteModeOffset(ModeState& st, void* obj,
     }
     memcpy((char*)obj + kOffCarBase, out, sizeof(out));
     memcpy(st.written, out, sizeof(st.written));
+    UpdateDriverTableEntry(mi, car, out);
     return true;
 }
 
@@ -957,6 +1247,11 @@ void ScannerSnapToStock()
         memcpy(st.written, out, sizeof(st.written));
     }
     s_loadedBakeValid = false;
+    // The next bind must re-capture: RESET restored the XML to stock, so the
+    // value the game had loaded is gone from both the file and the live camera.
+    s_bakeCapObj = nullptr;
+    s_bakeCapCar[0] = 0;
+    s_bakeCapMode[0] = 0;
 
     // Forget every assumption about the camera base: the next compose re-reads
     // it from the game. A RESET must leave nothing of ours behind.
@@ -970,6 +1265,40 @@ void ScannerSnapToStock()
     LeaveCriticalSection(&s_modeLock);
 }
 
+// What the game actually loaded for this camera at its last bind: the loose
+// override XML (if any) minus the stock locator. Cached per bind object so
+// the compose path stays I/O-free. APPLY rewrites the XML while the game
+// keeps the OLD bake in memory, so the cache must NOT follow the file until
+// the car/camera binds again - that is exactly why it is keyed on the live
+// camera object.
+static void CaptureLoadedBake(void* obj, const char* car, const char* mode, int mi)
+{
+    if (obj == s_bakeCapObj && strcmp(car, s_bakeCapCar) == 0 &&
+        strcmp(mode, s_bakeCapMode) == 0)
+        return;
+    strcpy_s(s_bakeCapCar, sizeof(s_bakeCapCar), car);
+    strcpy_s(s_bakeCapMode, sizeof(s_bakeCapMode), mode);
+    s_bakeCapObj = obj;
+
+    float bake[3] = { 0.0f, 0.0f, 0.0f };
+    char loc[64] = {0};
+    float cur[3] = {0,0,0}, stock[3] = {0,0,0};
+    if (ScannerClassLocator(mode, loc, sizeof(loc)) &&
+        ScannerCurrentLocator(car, loc, cur) &&
+        ScannerStockLocator(car, loc, stock))
+    {
+        bake[0] = cur[0] - stock[0];
+        bake[1] = cur[1] - stock[1];
+        bake[2] = cur[2] - stock[2];
+        if (fabsf(bake[0]) + fabsf(bake[1]) + fabsf(bake[2]) > 1e-5f)
+            SLog("scanner: loaded bake for %s [%s] loc=%s bake=(%.4f,%.4f,%.4f)\n",
+                 car, mode, loc, (double)bake[0], (double)bake[1], (double)bake[2]);
+    }
+    memcpy(s_loadedBake, bake, sizeof(s_loadedBake));
+    s_loadedBakeValid = true;
+    memcpy(s_modeBakeLoaded[mi], bake, sizeof(bake));
+}
+
 // Apply (car, mode) offsets to a driver camera object: bind-bake capture,
 // settings lookup, locked WriteModeOffset. Called only from the compose
 // hook (SetCameraObject) - see the no-spin-writer note below DriverWriter-
@@ -978,10 +1307,12 @@ static void ApplyDriverOffsets(void* obj, const char* car, const char* mode, boo
 {
     const int mi = ModeIndex(mode);
     if (mi < 0 || !obj || !car || !car[0] || !mode || !mode[0]) return;
-    // No bake subtraction: startup restore (overlay init) stock-ifies loose
-    // XML before any car load, so the game's locator table is always stock
-    // and the activation copy contains no bake. s_loadedBakeValid stays
-    // false and s_modeBakeLoaded stays 0 - fields are base + offset, once.
+
+    // The game may have LOADED a baked XML override for this car (persistent
+    // bakes). Capture what it actually loaded once per bind: every absolute
+    // write below is made relative to it, so the bake is applied exactly once
+    // (by the game) and the sliders move relative to it.
+    CaptureLoadedBake(obj, car, mode, mi);
 
     float ox = 0.0f, oy = 0.0f, oz = 0.0f, tilt = 0.0f;
     float bx = 0.0f, by = 0.0f, bz = 0.0f;
@@ -996,7 +1327,8 @@ static void ApplyDriverOffsets(void* obj, const char* car, const char* mode, boo
         s_modeGen.fetch_add(1, std::memory_order_release);
     }
     s_modes[mi].obj = obj;
-    WriteModeOffset(s_modes[mi], obj, ox, oy, oz, bx, by, bz, allowWrite);
+    WriteModeOffset(s_modes[mi], obj, ox, oy, oz, bx, by, bz, allowWrite, mi, car);
+    MaybeRequestDriverBaseTable(mi, car, s_modes[mi].base);
     LeaveCriticalSection(&s_modeLock);
 }
 // Inactive-object field holder: keeps non-active driver camera objects'
@@ -1004,18 +1336,28 @@ static void ApplyDriverOffsets(void* obj, const char* car, const char* mode, boo
 // subtraction - the table is stock so bases contain no bake). The game
 // snapshots the incoming camera at switch initiation from its fields, so
 // inactive objects must already hold edited values or the switch flashes
-// stock. Polls at 1 ms and writes ONLY on mismatch (no spin burn, no
-// adoption feedback - targets are absolute). Gen-guarded: cached objects
-// are cleared when the car changes.
+// stock. Polls at 3 ms (well below a frame, but a third of the wakeups the
+// 1 ms poll cost) and writes ONLY on mismatch (no spin burn, no adoption
+// feedback - targets are absolute). Gen-guarded: cached objects are cleared
+// when the car changes.
 static DWORD WINAPI DriverHoldThread(LPVOID)
 {
     uint32_t holdGen = 0;
     while (!s_disabled)
     {
+        // Once the per-car camera base table is located and patched, the game
+        // seeds every driver camera from the edited table entry at activation.
+        // Holding inactive objects from this thread is no longer needed; skip
+        // the 3 ms polling so it costs ~nothing while the table is active.
+        if (s_drvBaseTable)
+        {
+            Sleep(50);
+            continue;
+        }
         void* obj = s_camObj.load();
         bool fresh = obj && s_camLocked &&
                      (GetTickCount() - s_lastHookTick.load(std::memory_order_relaxed)) < 100;
-        if (!fresh) { Sleep(1); continue; }
+        if (!fresh) { Sleep(3); continue; }
 
         const uint32_t gen = ScannerCarGen();
         if (gen != holdGen)
@@ -1036,7 +1378,7 @@ static DWORD WINAPI DriverHoldThread(LPVOID)
         if (!car[0] || strcmp(car, "?") == 0 || strcmp(car, "(unknown)") == 0 ||
             !(incoming || s_carCertain.load()))
         {
-            Sleep(1);
+            Sleep(3);
             continue;
         }
 
@@ -1050,15 +1392,72 @@ static DWORD WINAPI DriverHoldThread(LPVOID)
             float ox = 0, oy = 0, oz = 0, tilt = 0;
             ScannerSettingsGet(car, s_modes[i].name, &ox, &oy, &oz, &tilt);
             if (ox == 0.0f && oy == 0.0f && oz == 0.0f) continue;
-            float target[3] = { s_modes[i].base[0] + ox, s_modes[i].base[1] + oy, s_modes[i].base[2] + oz };
+            float target[3] = { s_modes[i].base[0] + ox - s_modeBakeLoaded[i][0],
+                                s_modes[i].base[1] + oy - s_modeBakeLoaded[i][1],
+                                s_modes[i].base[2] + oz - s_modeBakeLoaded[i][2] };
             float cur[3] = {0,0,0};
             memcpy(cur, (char*)o2 + kOffCarBase, sizeof(cur));
             if (cur[0] != target[0] || cur[1] != target[1] || cur[2] != target[2])
                 memcpy((char*)o2 + kOffCarBase, target, sizeof(target));
         }
-        Sleep(1);
+        Sleep(3);
     }
     return 0;
+}
+
+static bool CamReadPtr(const void* p, void* dst, size_t n)
+{
+    if (!p || IsBadReadPtr(p, n)) return false;
+    memcpy(dst, p, n);
+    return true;
+}
+
+// Read the car id the game bound to this camera object. A camera's +0x48
+// points at its binding object, whose +0x290 is an MSVC std::string holding
+// the car file id (e.g. "NIS_SilviaKs_94"). This is the game's own
+// camera->vehicle binding (the chase reader uses the same +0x290 string), and
+// driver cameras carry it while composed, so it identifies the car exactly in
+// driver views as well - on every PC, with no per-car anchor table.
+static bool ReadCameraBoundCarId(void* obj, char* out, size_t cap)
+{
+    if (!out || cap == 0) return false;
+    out[0] = 0;
+    if (!obj) return false;
+    uintptr_t bind = 0;
+    if (!CamReadPtr((const char*)obj + 0x48, &bind, sizeof(bind)) || bind < 0x10000) return false;
+    uintptr_t strObj = 0;
+    if (!CamReadPtr((const char*)(uintptr_t)bind + 0x290, &strObj, sizeof(strObj)) || strObj < 0x10000)
+        return false;
+    unsigned char st[32] = {};
+    if (!CamReadPtr((const void*)strObj, st, sizeof(st))) return false;
+    uintptr_t sz = 0, capv = 0;
+    memcpy(&sz, st + 0x10, 8);
+    memcpy(&capv, st + 0x18, 8);
+    if (sz < 8 || sz > 31) return false;
+    char buf[32] = {};
+    if (capv <= 15)
+    {
+        if (sz > 15) return false;
+        memcpy(buf, st, (size_t)sz);
+    }
+    else
+    {
+        uintptr_t data = 0;
+        memcpy(&data, st, 8);
+        if (data < 0x10000) return false;
+        if (!CamReadPtr((const void*)data, buf, (size_t)sz)) return false;
+    }
+    buf[sz] = 0;
+    // Validate the xxx_..._dd shape, same rule as the chase camera reader.
+    size_t u1 = std::string::npos, u2 = std::string::npos;
+    for (size_t i = 0; i < sz; i++)
+        if (buf[i] == '_') { if (u1 == std::string::npos) u1 = i; u2 = i; }
+    if (u1 < 2 || u1 > 4 || u2 == u1 || sz - u2 != 3) return false;
+    if (!isdigit((unsigned char)buf[u2 + 1]) || !isdigit((unsigned char)buf[u2 + 2])) return false;
+    for (size_t i = 0; i < sz; i++)
+        if (!(isalnum((unsigned char)buf[i]) || buf[i] == '_')) return false;
+    strncpy_s(out, cap, buf, _TRUNCATE);
+    return true;
 }
 
 void SetCameraObject(void* obj)
@@ -1070,38 +1469,68 @@ void SetCameraObject(void* obj)
     ScannerReadCameraMode(obj, mode, sizeof(mode));
     bool anchorCertain = false;
 
-    // Diagnostic: log each distinct camera object that composes WITH a valid
-    // seat anchor (the car-identity signal). This tells us definitively whether
-    // a driver camera ever composes during a freeroam swap.
+    // The game's own camera->vehicle binding is authoritative identity in every
+    // view (including a driver view before any chase view has been entered).
+    char boundId[48] = {0};
+    const bool haveBoundId = ReadCameraBoundCarId(obj, boundId, sizeof(boundId));
+    if (haveBoundId)
+        ScannerSetCarFromToken(boundId);
+
+    // The interior cameras (Dash and Cockpit, both tagged "Driver" by the
+    // game) carry the seat anchor that identifies the car. Other classes come
+    // and go with the view. This anchor is the authoritative car identity in
+    // driver views: it changes the instant the new car's camera composes after
+    // a swap, so it is re-evaluated on every compose (the log line is still
+    // throttled to anchor changes). Never rely on a cached object/seat to
+    // suppress the identity write - a single missed reassert left the wrong
+    // car on screen until another camera class happened to compose.
     {
         float sx=0,sy=0,sz=0;
         memcpy(&sx,(char*)obj+kOffSeat,4);
         memcpy(&sy,(char*)obj+kOffSeat+4,4);
         memcpy(&sz,(char*)obj+kOffSeat+8,4);
         if (std::isfinite(sx) && std::isfinite(sy) && std::isfinite(sz) &&
-            fabsf(sx)>0.15f && fabsf(sx)<0.6f && sy>0.3f && sy<2.5f &&
+            fabsf(sx)>0.05f && fabsf(sx)<1.0f && sy>0.3f && sy<2.5f &&
             fabsf(sz)>0.02f && fabsf(sz)<1.6f)
         {
-            static void* s_lastAnchorObj = nullptr;
-            static float s_lastAnchorX = 0;
-            if (obj != s_lastAnchorObj || fabsf(sx - s_lastAnchorX) > 1e-4f)
+            const uint32_t bits = FloatBits(sx);
+            bool certain = false;
+            const char* matched = ResolveCar(bits, sy, sz, &certain);
+            // A tie-break corroborated by the camera binding (s_bindCar, set
+            // from ScannerSetCarFromToken above) is two independent signals
+            // agreeing. Learn this PC's live eye anchor for the car so future
+            // composes resolve it directly from the anchor as well.
+            if (matched && !certain && s_bindCar[0] &&
+                _stricmp(matched, s_bindCar) == 0)
             {
-                bool certain = false;
-                const char* matched = ResolveCar(FloatBits(sx), sy, sz, &certain);
+                certain = true;
+                LearnAnchor(bits, sy, sz, matched);
+            }
+            static void* s_lastAnchorObj = nullptr;
+            static uint32_t s_lastAnchorBits = 0;
+            static float s_lastAnchorY = 0, s_lastAnchorZ = 0;
+            if (obj != s_lastAnchorObj || bits != s_lastAnchorBits ||
+                fabsf(sy - s_lastAnchorY) > 1e-4f || fabsf(sz - s_lastAnchorZ) > 1e-4f)
+            {
                 SLog("scanner: ANCHOR compose '%s' tag='%.10s' seat=(%.5f,%.5f,%.5f) -> %s%s\n",
                      mode, (const char*)obj+kOffDriverTag, sx,sy,sz,
                      matched ? matched : "(no match)", certain ? "" : " (tie-break)");
-                s_lastAnchorObj = obj; s_lastAnchorX = sx;
-                // Only an UNAMBIGUOUS anchor may name the car. Tie-breaks are
-                // what made the old identity flip between cars.
-                if (matched && certain)
-                {
-                    anchorCertain = true;
-                    ScannerSetCarFromAnchor(FloatBits(sx), sy, sz);
-                }
+                s_lastAnchorObj = obj; s_lastAnchorBits = bits;
+                s_lastAnchorY = sy; s_lastAnchorZ = sz;
+            }
+            // Only an UNAMBIGUOUS anchor may name the car. Tie-breaks are
+            // what made the old identity flip between cars.
+            if (matched && certain)
+            {
+                anchorCertain = true;
+                // In a chase view the chase camera's own car-id binding is
+                // authoritative (ScannerSetCarFromAnchor also guards this).
+                if (!ScannerCameraCarActive())
+                    ScannerSetCarFromAnchor(bits, sy, sz);
             }
         }
     }
+    if (haveBoundId) anchorCertain = true;
 
     // The interior cameras (Dash and Cockpit, both tagged "Driver" by the
     // game) carry the seat anchor that identifies the car. Other classes come
@@ -1142,9 +1571,10 @@ void SetCameraObject(void* obj)
 static void RefreshCarIdentity()
 {
     // DISABLED: the seat-anchor tie-break resolves to the wrong car (multiple
-    // cars share the same anchor X), and it fought the authoritative camera-
-    // graph car id (CameraCarId) causing the footer to flip between cars.
-    // Car identity now comes solely from CameraCarId's BFS of the live camera.
+    // cars share the same anchor X), and it fought the authoritative sources
+    // causing the footer to flip between cars. Car identity now comes solely
+    // from the live driver seat anchor (SetCameraObject) and the chase
+    // camera's own car-id binding (overlay.cpp ReadChaseCameraCar).
     return;
     void* obj = s_camObj.load();
     if (!obj) return;
@@ -1355,9 +1785,15 @@ static void UpdateCamState()
         static bool s_hookInstalled = false;
         if (!s_hookInstalled && inCar)
         {
+            // The ntdll file hooks are NOT installed anymore. Their identity
+            // outputs have no consumer left: the driver seat anchor and the
+            // chase camera's own car-id binding are the only identity sources,
+            // and the one reader of FileHookLastNonTrafficCar discards it. The
+            // hooks added string processing to every file open in the process
+            // for nothing. The FileHook* entry points stay as harmless flag
+            // setters; nothing reads those flags when the hook is absent.
             s_hookInstalled = true;
-            bool ok = FileHookInstall();   // installed here, at the first in-car camera, not during the splash
-            SLog("scanner: file hook %s\n", ok ? "ready (installed at first in-car camera)" : "NOT installed - ntdll patch failed");
+            SLog("scanner: file hook disabled (identity from seat anchor + chase binding)\n");
         }
         s_prevInCar = inCar;
         SLog("scanner: inCar %s t=%lu\n", inCar ? "0 -> 1" : "1 -> 0", (unsigned long)GetTickCount());
@@ -1390,183 +1826,11 @@ static void UpdateCamState()
     }
     s_camInCar.store(inCar);
 
-    // Editability: the camera is live and we have a confirmed car id from the
-    // camera-graph BFS. The old seat-anchor cross-check is gone because the
-    // anchor tie-break resolves to the WRONG car (multiple cars share the X),
-    // which locked every slider out whenever the BFS had the correct car.
+    // Editability: the camera is live and we have a confirmed car id (from
+    // the driver seat anchor or the chase camera's car-id binding).
     bool editable = inCar && s_car[0] && strcmp(s_car, "?") != 0 &&
                     strcmp(s_car, "(unknown)") != 0;
     s_camEditable.store(editable);
-}
-
-// Find the car id from the live camera object via a bounded BFS through its
-// pointer graph. Both driver and chase cameras are attached to the player's
-// car; a car-id string (e.g. SAL_S7_04) is reachable within 2 pointer hops from
-// the camera object. This is universal - it works in driver AND chase views.
-// Verified live: driver cam -> [+0x48] -> node -> [+0x290] -> "SAL_S7_04".
-static bool CameraCarId(char* out, size_t cap)
-{
-    if (!out || !cap) { if (out) out[0] = 0; }
-    void* cam = s_camObj.load();
-    if (!cam) return false;
-
-    // The car id used to be 2 hops away; after the game update it is not, so
-    // search deeper (bounded queue keeps this cheap).
-    struct Node { void* addr; int depth; };
-    Node queue[2048]; int qh = 0, qt = 0;
-    queue[qt++] = { cam, 0 };
-    // Fixed open-addressed hash set instead of std::set: the old set did a
-    // heap allocation per visited node. On a failed scan (up to 2048 nodes,
-    // 5x/s in menus/garage) that churned the allocator and cost real frames.
-    enum { kSeenCap = 4096 };
-    uintptr_t seenKeys[kSeenCap] = {};
-    auto seenInsert = [&seenKeys](uintptr_t key) -> bool {
-        size_t h = (size_t)((key >> 4) * 11400714819323198485ull >> (64 - 12));
-        for (size_t i = 0; i < (size_t)kSeenCap; i++)
-        {
-            uintptr_t& slot = seenKeys[(h + i) & (kSeenCap - 1)];
-            if (slot == key) return false;
-            if (slot == 0) { slot = key; return true; }
-        }
-        return false;
-    };
-    unsigned char obj[0x800];
-    unsigned char blob[0x200];
-
-    // Diagnostics: when identity cannot be resolved, dump what the BFS sees at
-    // +0x290 for the first nodes (throttled to one dump per 5 s, max 10 lines).
-    static DWORD s_diagAt = 0;
-    const bool diag = (GetTickCount() - s_diagAt) > 30000;   // keep the log quiet
-    int diagCount = 0;
-
-    while (qh < qt && qh < 2048)
-    {
-        Node n = queue[qh++];
-        if (n.depth > 4) continue;
-        uintptr_t base = (uintptr_t)n.addr;
-        if (!seenInsert(base)) continue;
-        if (!ReadProcessMemory(GetCurrentProcess(), (void*)base, obj, sizeof(obj), nullptr))
-            continue;
-
-        if (diag && diagCount < 10)
-        {
-            uintptr_t dp = 0;
-            memcpy(&dp, obj + 0x290, 8);
-            char str[33] = {0};
-            bool ok = dp >= 0x10000 && dp < 0x7FFFFFFFFFFF &&
-                      ReadProcessMemory(GetCurrentProcess(), (void*)dp, str, 32, nullptr);
-            if (!ok) { memcpy(str, obj + 0x290, 32); }
-            for (int i = 0; i < 32; i++)
-                if ((unsigned char)str[i] < 32 || (unsigned char)str[i] > 126) str[i] = '.';
-            str[32] = 0;
-            SLog("camera BFS: depth=%d node=%p +0x290->%p '%s'\n",
-                 n.depth, n.addr, (void*)dp, str);
-            diagCount++;
-        }
-
-        // FAST PATH: the car-id std::string lives at +0x290 of a camera-bound
-        // node (verified live in every view). Check it first: follow the data
-        // pointer and the inline buffer.
-        {
-            uintptr_t sp = 0;
-            memcpy(&sp, obj + 0x290, 8);
-            if (sp >= 0x10000 && sp < 0x7FFFFFFFFFFF &&
-                ReadProcessMemory(GetCurrentProcess(), (void*)sp, blob, 0x40, nullptr))
-            {
-                for (size_t k = 0; k < 0x20 && blob[k]; k++)
-                {
-                    if (!((blob[k] >= 'A' && blob[k] <= 'Z') || (blob[k] >= 'a' && blob[k] <= 'z'))) break;
-                    size_t e = k;
-                    while (e < 0x20 && ((blob[e] >= 'A' && blob[e] <= 'Z') ||
-                           (blob[e] >= 'a' && blob[e] <= 'z') || (blob[e] >= '0' && blob[e] <= '9') ||
-                            blob[e] == '_')) e++;
-                    size_t L = e - k;
-                    if (L >= 8 && L <= 20)
-                    {
-                        std::string s((char*)blob + k, L);
-                        size_t u1 = s.find('_'), u2 = s.rfind('_');
-                        if (u1 != std::string::npos && u1 >= 2 && u1 <= 4 && u2 != u1 &&
-                            L - u2 == 3 && isdigit((unsigned char)s[u2+1]) && isdigit((unsigned char)s[u2+2]))
-                        {
-                            for (size_t a = 0; a < kSeatAnchorCount; a++)
-                                if (_stricmp(kSeatAnchors[a].name, s.c_str()) == 0)
-                                {
-                                    strncpy_s(out, cap, kSeatAnchors[a].name, _TRUNCATE);
-                                    return true;
-                                }
-                        }
-                    }
-                    break;
-                }
-            }
-        }
-
-        // Look for a car-id string anywhere in this node (both SSO std::string
-        // data and heap string data appear inline within a readable block).
-        for (size_t i = 0; i + 8 <= sizeof(obj); )
-        {
-            unsigned char c = obj[i];
-            if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'))) { i++; continue; }
-            size_t j = i;
-            while (j < sizeof(obj) && ((obj[j] >= 'A' && obj[j] <= 'Z') ||
-                   (obj[j] >= 'a' && obj[j] <= 'z') || (obj[j] >= '0' && obj[j] <= '9') ||
-                    obj[j] == '_')) j++;
-            size_t L = j - i;
-            if (L >= 8 && L <= 20)
-            {
-                std::string s((char*)obj + i, L);
-                size_t u1 = s.find('_'), u2 = s.rfind('_');
-                if (u1 != std::string::npos && u1 >= 2 && u1 <= 4 && u2 != u1 &&
-                    L - u2 == 3 && isdigit((unsigned char)s[u2+1]) && isdigit((unsigned char)s[u2+2]))
-                {
-                    // Sanity: must be a known car
-                    for (size_t a = 0; a < kSeatAnchorCount; a++)
-                        if (_stricmp(kSeatAnchors[a].name, s.c_str()) == 0)
-                        {
-                            strncpy_s(out, cap, kSeatAnchors[a].name, _TRUNCATE);
-                            return true;
-                        }
-                }
-            }
-            i = j;
-        }
-        // Follow pointer fields for the next BFS level
-        if (n.depth < 2)
-        {
-            for (size_t off = 0; off + 8 <= sizeof(obj); off += 8)
-            {
-                uintptr_t p = 0;
-                memcpy(&p, obj + off, 8);
-                if (p < 0x10000 || p > 0x7FFFFFFFFFFF || p == base) continue;
-                if (qt < 2048) queue[qt++] = { (void*)p, n.depth + 1 };
-            }
-        }
-    }
-    if (diag && diagCount) s_diagAt = GetTickCount();
-    return false;
-}
-
-// True if the id contains "traffic" (case-insensitive). Traffic variants
-// (HON_Acty_Traffic_94 etc.) are AI cars streamed into the world; the player
-// can never be driving one, so the graph scan must never name the player
-// after them.
-static bool IdContainsTraffic(const char* s)
-{
-    if (!s) return false;
-    static const char kPat[] = "traffic";
-    for (const char* p = s; *p; ++p)
-    {
-        bool m = true;
-        for (int i = 0; kPat[i]; i++)
-        {
-            char c = p[i];
-            if (!c) { m = false; break; }
-            if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
-            if (c != kPat[i]) { m = false; break; }
-        }
-        if (m) return true;
-    }
-    return false;
 }
 
 static DWORD WINAPI ScanWorker(LPVOID)
@@ -1584,93 +1848,19 @@ static DWORD WINAPI ScanWorker(LPVOID)
             FileHookLastNonTrafficCar(tok, sizeof(tok));  // consume token, discard
         }
 
-        // Universal car detection: find the car id from the live camera's
-        // pointer graph (works in every view - driver and chase). Replace the
-        // stale car id when it differs.
-        {
-            static DWORD s_lastCameraCarCheck = 0;
-            DWORD nowTick = GetTickCount();
-            if (nowTick - s_lastCameraCarCheck >= 200)
-            {
-                s_lastCameraCarCheck = nowTick;
-                char cid[64] = {0};
-                if (CameraCarId(cid, sizeof(cid)) && cid[0])
-                {
-                    // Cross-check the graph result against the live seat anchor.
-                    // A deep BFS can hit a stale/other car's string; if the named
-                    // car's seat X does not match the camera's actual seat X, the
-                    // name is wrong and must not be shown.
-                    bool anchorOk = true;
-                    void* camo = s_camObj.load();
-                    if (camo)
-                    {
-                        float sx = 0.0f, sy = 0.0f, sz = 0.0f;
-                        memcpy(&sx, (char*)camo + kOffSeat, sizeof(sx));
-                        memcpy(&sy, (char*)camo + kOffSeat + 4, sizeof(sy));
-                        memcpy(&sz, (char*)camo + kOffSeat + 8, sizeof(sz));
-
-                        if (IdContainsTraffic(cid))
-                        {
-                            // AI traffic variant - never the player's car.
-                            anchorOk = false;
-                        }
-                        else
-                        {
-                            // A CERTAIN seat-anchor resolution outranks the
-                            // graph. The X-only check below cannot separate
-                            // cars whose seat X differs by millimetres
-                            // (PEU_205Rallye_91 lfX -0.305919 vs the traffic
-                            // Acty -0.312499: 6.6 mm apart, inside the 20 mm
-                            // tolerance), which let the overlay flap between
-                            // the player's car and a streamed traffic car
-                            // every 200 ms scan. The full anchor (X bit-exact
-                            // + Y/Z scoring) resolves PEU certain.
-                            bool anchCertain = false;
-                            const char* anch = ResolveCar(FloatBits(sx), sy, sz, &anchCertain);
-                            if (anch && anchCertain)
-                            {
-                                anchorOk = (_stricmp(anch, cid) == 0);
-                            }
-                            else
-                            {
-                                for (size_t a = 0; a < kSeatAnchorCount; a++)
-                                {
-                                    if (_stricmp(kSeatAnchors[a].name, cid) == 0)
-                                    {
-                                        anchorOk = fabsf(sx - kSeatAnchors[a].lfX) < 0.02f ||
-                                                   fabsf(sx - kSeatAnchors[a].rfX) < 0.02f;
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    if (!anchorOk)
-                    {
-                        static DWORD s_rejAt = 0;
-                        if (GetTickCount() - s_rejAt > 5000)
-                        {
-                            s_rejAt = GetTickCount();
-                            SLog("scanner: camera car %s REJECTED - seat anchor does not match\n", cid);
-                        }
-                    }
-                    else if (strcmp(cid, s_car) != 0)
-                    {
-                        strcpy_s(s_car, sizeof(s_car), cid);
-                        SaveLastCar(cid);
-                        s_carCertain.store(true);
-                        s_carGen.fetch_add(1, std::memory_order_release);
-                        SLog("scanner: camera car -> %s\n", cid);
-                    }
-                }
-                else
-                {
-                    // Failed BFS is expensive (up to 2048 nodes x 2 KB reads
-                    // + byte scans). Retry ~1 s later instead of 5x/s.
-                    s_lastCameraCarCheck += 800;
-                }
-            }
-        }
+        // Car identity is event-driven from the two authoritative sources and
+        // never guessed here:
+        //   - driver views: the seat anchor carried by the composing interior
+        //     camera (SetCameraObject -> ScannerSetCarFromAnchor);
+        //   - chase views: the active chase camera's own car-id binding
+        //     (overlay.cpp ReadChaseCameraCar -> ScannerSetCarFromToken).
+        // The old camera-graph BFS scanned arbitrary reachable heap nodes for
+        // any known car-id string. After a car swap the graph fans out into
+        // world/streaming structures, so the first match was a random car
+        // (traffic, other players, garage), overwriting the correct identity
+        // every 200 ms - even after its own seat-anchor cross-check had
+        // rejected it. Removed: it is not a camera->vehicle binding and only
+        // produced wrong cars and wasted CPU.
 
         if (s_camLocked)
         {
@@ -1690,11 +1880,15 @@ static DWORD WINAPI ScanWorker(LPVOID)
         else
         {
             s_camEditable.store(false);
-            Sleep(200);
+            // When the overlay is hidden, pause longer between loops so
+            // the thread does not wake 50×/s doing nothing.
+            Sleep(g_overlayOn ? 20 : 200);
             continue;
         }
 
-        Sleep(20);
+        // When the overlay is visible, keep the base loop responsive;
+        // when hidden, stretch the interval to reduce CPU wakeups.
+        Sleep(g_overlayOn ? 20 : 200);
     }
     return 0;
 }
@@ -1986,14 +2180,21 @@ void ScannerSetCarFromToken(const char* token)
     }
     if (!pretty) pretty = token;   // DLC car with no anchor still has a name
     const char* carName = PrettyForCar(pretty);
+    // Remember the authoritative car id the chase camera bound even if the
+    // displayed name already matches: the driver-camera path uses it to
+    // corroborate a seat-anchor tie-break and learn the live eye anchor.
+    strcpy_s(s_bindCar, sizeof(s_bindCar), pretty);
     if (strcmp(s_car, carName) != 0)
     {
         SLog("scanner: player car at load -> %s\n", carName);
         strcpy_s(s_car, sizeof(s_car), carName);
         SaveLastCar(carName);
-        strcpy_s(s_bindCar, sizeof(s_bindCar), pretty);
         s_carCertain.store(true);
         s_carGen.fetch_add(1, std::memory_order_release);
+    }
+    else if (!s_carCertain.load())
+    {
+        s_carCertain.store(true);
     }
 }
 
@@ -2003,18 +2204,26 @@ void ScannerSetCarFromToken(const char* token)
 // and needs no compose timing, file loads or camera cycling.
 void ScannerSetCarFromAnchor(uint32_t bits, float anchorY, float anchorZ)
 {
+    // In a chase view the chase camera's own car-id string (camera+0x290) is
+    // the game's camera->vehicle binding and is authoritative; a stale or
+    // cached driver-camera anchor must never fight it.
+    if (ScannerCameraCarActive()) return;
     bool certain = false;
     const char* matched = ResolveCar(bits, anchorY, anchorZ, &certain);
-    if (!matched) return;
+    if (!matched || !certain) return;
     const char* carName = PrettyForCar(matched);
-    if (strcmp(s_car, carName) == 0) return;
+    if (strcmp(s_car, carName) == 0)
+    {
+        s_carCertain.store(true);
+        return;
+    }
     if (!(anchorY > -0.6f && anchorY < 2.5f && fabsf(anchorZ) > 1e-6f && anchorZ > -1.6f && anchorZ < 1.6f))
         return;
     SLog("scanner: player car (anchor scan) -> %s\n", carName);
     strcpy_s(s_car, sizeof(s_car), carName);
-    if (certain) SaveLastCar(carName);
+    SaveLastCar(carName);
     strcpy_s(s_bindCar, sizeof(s_bindCar), matched);
-    s_carCertain.store(certain);
+    s_carCertain.store(true);
     s_carGen.fetch_add(1, std::memory_order_release);
 }
 
@@ -2024,8 +2233,17 @@ void ScannerSettingsSet(const char* car, const char* mode, float x, float y, flo
     EnsureSetLock();
     const std::string key = SettingsKey(car, mode);
     EnterCriticalSection(&s_setLock);
+    auto it = s_settings.find(key);
+    if (it != s_settings.end() &&
+        it->second.x == x && it->second.y == y &&
+        it->second.z == z && it->second.tilt == tilt)
+    {
+        LeaveCriticalSection(&s_setLock);
+        return;
+    }
     ModeSettings& e = s_settings[key];
     e.x = x; e.y = y; e.z = z; e.tilt = tilt;
+    s_settingsGen.fetch_add(1, std::memory_order_release);
     LeaveCriticalSection(&s_setLock);
 }
 
@@ -2035,7 +2253,8 @@ void ScannerSettingsForget(const char* car, const char* mode)
     EnsureSetLock();
     const std::string key = SettingsKey(car, mode);
     EnterCriticalSection(&s_setLock);
-    s_settings.erase(key);
+    if (s_settings.erase(key) > 0)
+        s_settingsGen.fetch_add(1, std::memory_order_release);
     LeaveCriticalSection(&s_setLock);
 }
 
@@ -2048,9 +2267,11 @@ void ScannerSettingsForgetCar(const char* car)
         lc += (car[i] >= 'A' && car[i] <= 'Z') ? (char)(car[i] + 32) : car[i];
     const std::string prefix = lc + "\t";
     EnterCriticalSection(&s_setLock);
+    bool erased = false;
     for (auto it = s_settings.begin(); it != s_settings.end(); )
-        if (it->first.compare(0, prefix.size(), prefix) == 0) it = s_settings.erase(it);
+        if (it->first.compare(0, prefix.size(), prefix) == 0) { it = s_settings.erase(it); erased = true; }
         else ++it;
+    if (erased) s_settingsGen.fetch_add(1, std::memory_order_release);
     LeaveCriticalSection(&s_setLock);
 }
 
@@ -2060,8 +2281,16 @@ void ScannerSettingsBakedSet(const char* car, const char* mode, float bx, float 
     EnsureSetLock();
     const std::string key = SettingsKey(car, mode);
     EnterCriticalSection(&s_setLock);
+    auto it = s_settings.find(key);
+    if (it != s_settings.end() && it->second.bx == bx && it->second.by == by &&
+        it->second.bz == bz && it->second.bt == bt && it->second.btValid)
+    {
+        LeaveCriticalSection(&s_setLock);
+        return;
+    }
     ModeSettings& e = s_settings[key];
     e.bx = bx; e.by = by; e.bz = bz; e.bt = bt; e.btValid = true;
+    s_settingsGen.fetch_add(1, std::memory_order_release);
     LeaveCriticalSection(&s_setLock);
     // Nothing else to do: the subtraction uses s_loadedBake (what the game
     // actually has), so rewriting the marker cannot move the camera.
@@ -2075,8 +2304,15 @@ void ScannerSettingsBakedUpdatePos(const char* car, const char* mode, float bx, 
     EnsureSetLock();
     const std::string key = SettingsKey(car, mode);
     EnterCriticalSection(&s_setLock);
+    auto it = s_settings.find(key);
+    if (it != s_settings.end() && it->second.bx == bx && it->second.by == by && it->second.bz == bz)
+    {
+        LeaveCriticalSection(&s_setLock);
+        return;
+    }
     ModeSettings& e = s_settings[key];
     e.bx = bx; e.by = by; e.bz = bz;
+    s_settingsGen.fetch_add(1, std::memory_order_release);
     LeaveCriticalSection(&s_setLock);
     // See above: the camera follows s_loadedBake, not this marker.
 }
@@ -2300,6 +2536,8 @@ void ScannerSettingsLoad()
 void ScannerSettingsSave()
 {
     EnsureSetLock();
+    const unsigned long long saveGen = s_settingsGen.load(std::memory_order_acquire);
+    if (saveGen == s_settingsSavedGen.load(std::memory_order_acquire)) return;
     const std::string dir = ScannerDataDir(true);
     if (dir.empty()) return;
 
@@ -2377,6 +2615,7 @@ void ScannerSettingsSave()
         const std::string legacy = SettingsFilePath();
         if (!legacy.empty() && GetFileAttributesA(legacy.c_str()) != INVALID_FILE_ATTRIBUTES)
             DeleteFileA(legacy.c_str());
+        s_settingsSavedGen.store(saveGen, std::memory_order_release);
     }
 }
 

@@ -116,6 +116,18 @@ bool    ScannerLogReady();          // the overlay's fh6camtool.log is open
 
 void    ScannerSnapToStock();       // remove a loaded XML bake from the live camera
 
+// Per-car camera base table (driver entries). The overlay locates the table;
+// scanner patches/primes the driver-mode slots and keeps them in sync.
+int     ScannerInstallDriverBaseTable(uintptr_t tableAddr, const char* car);
+void    ScannerClearDriverBaseTable();
+// Implemented in overlay.cpp: ask the table scanner to find the per-car base
+// table using a driver-camera slot's stock triplet (for cars with driver-only
+// saved edits, where no chase scan would otherwise trigger).
+void    OverlayRequestDriverBaseTableScan(int slotFloatIndex, float x, float y, float z);
+// Implemented in overlay.cpp: true when the loaded car has nonzero chase
+// deltas (saved edits that need the per-car chase table slots patched).
+bool    OverlayChaseHasEdits();
+
 bool    ScannerFolderWritable(const char* folder);  // probe file create+delete
 std::string ScannerDataDir(bool create);             // game folder, or %LOCALAPPDATA%\FH6CamTool
 std::string ScannerGameDir();                        // game folder (8.3-safe ANSI path)
