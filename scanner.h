@@ -41,6 +41,8 @@ uint32_t    ScannerModeGen();        // bumped whenever the active mode changes
 bool    ScannerSettingsGet(const char* car, const char* mode, float* x, float* y, float* z, float* tilt);
 void    ScannerSettingsSet(const char* car, const char* mode, float x, float y, float z, float tilt);
 void    ScannerSetCarFromToken(const char* token);   // set current car (player car at loading boundary)
+void    ScannerNoteBoundCarId(const char* token);    // fast path: same id as already bound -> no-op
+void    ScannerSetCameraObjectEx(void* obj, const char* mode); // compose hook entry with cached mode
 void    ScannerSetCarFromAnchor(uint32_t bits, float anchorY, float anchorZ);  // set car from driver-cam seat anchor (view-independent)
 void    ScannerCameraCarActive(bool active);   // true when chase camera car id is authoritative
 bool    ScannerCameraCarActive();
@@ -130,6 +132,13 @@ bool    OverlayChaseHasEdits();
 
 bool    ScannerFolderWritable(const char* folder);  // probe file create+delete
 std::string ScannerDataDir(bool create);             // game folder, or %LOCALAPPDATA%\FH6CamTool
+// Per-car data files live in <data dir>\mediapc\Cars\<Car>\<fileName>.
+std::string ScannerCarDataPath(const char* car, const char* fileName);
+// Recover the lowercase car token from a per-car data file path (new layout
+// or legacy root "<legacyPrefix><car>.txt").
+std::string ScannerCarFromCarFilePath(const std::string& path, const char* legacyPrefix);
+// Move legacy game-root "<legacyPrefix><car>.txt" files into per-car folders.
+void    ScannerMigrateLegacyCarFiles(const char* legacyPrefix, const char* newName);
 std::string ScannerGameDir();                        // game folder (8.3-safe ANSI path)
 bool    ScannerEnsureMediappcCarsDir(); // create mediapc\Cars if missing (never deletes)
 bool    FileHookInstall();             // ntdll SSAT trampoline hook on NtCreateFile/NtOpenFile (call once at module load)

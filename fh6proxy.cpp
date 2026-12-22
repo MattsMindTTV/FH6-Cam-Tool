@@ -1,4 +1,4 @@
-// dxgi.dll - Forza Horizon 6 cockpit camera tilt proxy + in-process overlay host.
+﻿// dxgi.dll - Forza Horizon 6 cockpit camera tilt proxy + in-process overlay host.
 //
 // A minimal DXGI proxy installed as a NEW file in the game folder (no files
 // already in the folder are modified; the real System32 dxgi.dll is never
@@ -353,6 +353,101 @@ static bool IsChaseVtable(void* vt)
     return false;
 }
 
+// Hot-path object cache: classify each camera object once (vtable/tag/mode/orig)
+// so the per-frame compose callback does no VirtualQuery/string/scan work.
+// Camera objects are long-lived per class; the cache is keyed on (obj, vtable)
+// so a freed/reused slot is re-classified if its vtable changes.
+struct HookObjCache
+{
+    void* obj;
+    void* vt;
+    void* orig;
+    char  mode[32];
+    unsigned char kind;   // 1 = chase, 2 = driver camera, 3 = other camera
+};
+static HookObjCache s_hookObjCache[32];
+static int s_hookObjNext = 0;
+
+static HookObjCache* FindHookObj(void* obj, void* vt)
+{
+    for (int i = 0; i < 32; i++)
+        if (s_hookObjCache[i].kind && s_hookObjCache[i].obj == obj && s_hookObjCache[i].vt == vt)
+            return &s_hookObjCache[i];
+    return nullptr;
+}
+static HookObjCache* AddHookObj(void* obj, void* vt, void* orig, const char* mode, unsigned char kind)
+{
+    int slot = -1;
+    for (int i = 0; i < 32; i++)
+        if (!s_hookObjCache[i].kind) { slot = i; break; }
+    if (slot < 0) slot = (s_hookObjNext++) & 31;
+    HookObjCache& c = s_hookObjCache[slot];
+    c.obj = obj; c.vt = vt; c.orig = orig; c.kind = kind;
+    if (mode) strncpy_s(c.mode, sizeof(c.mode), mode, _TRUNCATE);
+    else c.mode[0] = 0;
+    return &c;
+}
+
+static void* ChaseComposeFast(void* self, void* dest, void* orig)
+{
+    OverlayChasePreCompose(self, "");
+    Slot60Fn call = orig ? (Slot60Fn)orig : g_orig60;
+    return call ? call(self, dest) : nullptr;
+}
+
+static void* DriverComposeFast(void* self, void* dest, void* orig, const char* mode)
+{
+    ScannerSetCameraObjectEx(self, mode);
+    Slot60Fn call = orig ? (Slot60Fn)orig : g_orig60;
+    if (!call) return nullptr;
+
+    float pitch = ScannerTiltRadians(mode);
+    if (pitch == 0.0f)
+        return call(self, dest);
+
+    // the look axis lives at camera+0x570 (self is live: the game is composing it)
+    float* look = (float*)((char*)self + 0x570);
+    float saved[4];
+    memcpy(saved, look, sizeof(saved));
+
+    // the car's up vector lives at deeper-0x4E0 where
+    //   deeper = *(*(camera+0x48) + 0x76E0)
+    float up[3] = { 0.0f, 1.0f, 0.0f };
+    void* inner = nullptr;
+    if (MemReadable((const char*)self + 0x48, sizeof(void*)))
+        memcpy(&inner, (const char*)self + 0x48, sizeof(inner));
+    void* deeper = nullptr;
+    if (inner && MemReadable((const char*)inner + 0x76E0, sizeof(void*)))
+        memcpy(&deeper, (const char*)inner + 0x76E0, sizeof(deeper));
+    if (deeper && MemReadable((const char*)deeper - 0x4E0, sizeof(up)))
+        memcpy(up, (const char*)deeper - 0x4E0, sizeof(up));
+
+    // right = normalize(cross(look, up))
+    float rt[3] = {
+        look[1] * up[2] - look[2] * up[1],
+        look[2] * up[0] - look[0] * up[2],
+        look[0] * up[1] - look[1] * up[0]
+    };
+    float rl = sqrtf(rt[0] * rt[0] + rt[1] * rt[1] + rt[2] * rt[2]);
+    if (rl < 1e-5f) return call(self, dest);
+    rt[0] /= rl; rt[1] /= rl; rt[2] /= rl;
+
+    // rotate the look axis around the right vector by `pitch`
+    float ct = cosf(pitch), st = sinf(pitch);
+    float cr[3] = {
+        rt[1] * look[2] - rt[2] * look[1],
+        rt[2] * look[0] - rt[0] * look[2],
+        rt[0] * look[1] - rt[1] * look[0]
+    };
+    look[0] = look[0] * ct + cr[0] * st;
+    look[1] = look[1] * ct + cr[1] * st;
+    look[2] = look[2] * ct + cr[2] * st;
+
+    void* ret = call(self, dest);
+    memcpy(look, saved, sizeof(saved));   // restore - the game recomputes it next frame anyway
+    return ret;
+}
+
 static void* __cdecl HookSlot60(void* self, void* dest)
 {
     if (!self)
@@ -364,23 +459,34 @@ static void* __cdecl HookSlot60(void* self, void* dest)
     if (!g_toolReady.load(std::memory_order_acquire))
         return CallOriginalCompose(self, dest);
 
-    // Chase fast path FIRST. Only touches the config fields (OverlayChasePreCompose)
-    // and the original compose thunk - never the driver-camera fields. Runs on the
-    // game's compose thread, so the write lands before the camera matrix is built.
+    void* selfVt = nullptr;
+    memcpy(&selfVt, self, sizeof(selfVt));
+    HookObjCache* ce = FindHookObj(self, selfVt);
+    if (ce)
     {
-        void* selfVt = nullptr;
-        if (MemReadable(self, sizeof(selfVt)))
+        if (ce->kind == 2)
         {
-            memcpy(&selfVt, self, sizeof(selfVt));
-            if (IsChaseVtable(selfVt))
-            {
-                OverlayChasePreCompose(self, "");
-                void* orig = OriginalForObject(self);
-                Slot60Fn call = orig ? (Slot60Fn)orig : nullptr;
-                if (!call) return nullptr;
-                return call(self, dest);
-            }
+            // Cheap mode check (direct reads) in case the game recycles an
+            // object for another interior camera class.
+            char modeNow[32] = {0};
+            ScannerReadCameraMode(self, modeNow, sizeof(modeNow));
+            if (strcmp(modeNow, ce->mode) != 0)
+                strncpy_s(ce->mode, sizeof(ce->mode), modeNow, _TRUNCATE);
+            return DriverComposeFast(self, dest, ce->orig, ce->mode);
         }
+        if (ce->kind == 1)
+            return ChaseComposeFast(self, dest, ce->orig);
+        Slot60Fn call = (Slot60Fn)ce->orig;
+        return call ? call(self, dest) : (g_orig60 ? g_orig60(self, dest) : nullptr);
+    }
+
+    // ---- Slow path: first sighting of this object/vtable ----------------
+    // Chase vtable fast path (only populated if a chase vtable was patched).
+    if (IsChaseVtable(selfVt))
+    {
+        void* orig = OriginalForObject(self);
+        AddHookObj(self, selfVt, orig, "", 1);
+        return ChaseComposeFast(self, dest, orig);
     }
 
     // Chase cameras compose through their own vtable slot 0x60, which is
@@ -400,7 +506,6 @@ static void* __cdecl HookSlot60(void* self, void* dest)
                 g_chaseCamObj.store(self);   // capture the live camera for world-position car detection
                 DiagLine("chase: hook saw follow camera", ct);
             }
-
         }
     }
 
@@ -410,7 +515,13 @@ static void* __cdecl HookSlot60(void* self, void* dest)
     // physics objects sharing the base-class vtable slot - fails these few
     // comparisons and pays nothing.
     const char* tag = (const char*)self + 0x610;
-    if (!MemReadable(tag, 16)) return g_orig60(self, dest);
+    if (!MemReadable(tag, 16))
+    {
+        void* orig = OriginalForObject(self);
+        AddHookObj(self, selfVt, orig, "", 3);
+        Slot60Fn call = orig ? (Slot60Fn)orig : g_orig60;
+        return call ? call(self, dest) : nullptr;
+    }
     {
         char c0 = tag[0];
         bool tagOk = false;
@@ -442,7 +553,10 @@ static void* __cdecl HookSlot60(void* self, void* dest)
                 memcpy(raw, tag, 16);
                 SLog("hook: tag-gate reject obj=%p vt=%p raw='%s'\n", self, vt, raw);
             }
-            return g_orig60(self, dest);
+            void* orig = OriginalForObject(self);
+            AddHookObj(self, selfVt, orig, "", 3);
+            Slot60Fn call = orig ? (Slot60Fn)orig : g_orig60;
+            return call ? call(self, dest) : nullptr;
         }
     }
 
@@ -453,9 +567,7 @@ static void* __cdecl HookSlot60(void* self, void* dest)
 
     // Chase cameras have a DIFFERENT, UNKNOWN object layout. Reading or writing
     // driver-camera fields (seat anchor at +0x530, carBase at +0x540) on them
-    // corrupts game memory and crashes the game. For chase classes: bring the
-    // overlay up, do only the safe chase compose, then call through - nothing
-    // else. (This is the rule from the known-good stable build.)
+    // corrupts game memory and crashes the game.
     const bool chaseTag = (strcmp(mode, "FollowLowCam") == 0 ||
                            strcmp(mode, "FollowHighCam") == 0 ||
                            strcmp(mode, "FollowExtendedCam") == 0 ||
@@ -463,16 +575,9 @@ static void* __cdecl HookSlot60(void* self, void* dest)
                            strcmp(mode, "FollowHigh") == 0);
     if (chaseTag)
     {
-        // The overlay is started by WorkerThread once the game window exists;
-        // never create windows from inside the game's compose path.
-        // Try to apply our chase edits in the compose thread. OverlayChasePreCompose
-        // matches the camera pointer against cfg+0x48 and is a no-op if it doesn't
-        // match; this is the only way to be instant.
-        OverlayChasePreCompose(self, mode);
         void* orig = OriginalForObject(self);
-        Slot60Fn call = orig ? (Slot60Fn)orig : g_orig60;
-        if (!call) return g_orig60(self, dest);
-        return call(self, dest);
+        AddHookObj(self, selfVt, orig, mode, 1);
+        return ChaseComposeFast(self, dest, orig);
     }
 
     // Log every change of the camera ON SCREEN - its class and its anchor.
@@ -491,8 +596,6 @@ static void* __cdecl HookSlot60(void* self, void* dest)
         static bool   s_viewHave = false;
         static uintptr_t s_viewVtbls[40] = {0};
         static int    s_viewVtblCount = 0;
-        // log only the first sighting of a vtable - a patching for the whole
-        // camera hierarchy would otherwise spam the log every frame
         void* vt = nullptr;
         if (MemReadable((const char*)self, sizeof(vt))) memcpy(&vt, self, sizeof(vt));
         bool vtblLogged = false;
@@ -509,9 +612,6 @@ static void* __cdecl HookSlot60(void* self, void* dest)
             fabsf(s_viewSeat[2] - seat[2]) > 1e-4f;
         if (changed)
         {
-            void* vt = nullptr;
-            if (MemReadable((const char*)self, sizeof(vt)))
-                memcpy(&vt, self, sizeof(vt));
             uintptr_t vtRva = (uintptr_t)vt - (uintptr_t)(void*)GetModuleHandleW(nullptr);
             char line[256];
             snprintf(line, sizeof(line), "VIEW %p class '%s' vtbl %p (rva 0x%llx) seat %.4f %.4f %.4f base %.4f %.4f %.4f",
@@ -525,68 +625,20 @@ static void* __cdecl HookSlot60(void* self, void* dest)
             s_viewHave = true;
         }
     }
-    // The overlay is started by WorkerThread once the game window exists.
 
     // The hook now runs for every camera class the game has, so the object
-    // has to be checked before anything is written to it. Chase classes are
-    // recognised by their class tag (see above).
+    // has to be checked before anything is written to it.
     if (!ScannerIsCameraObject(self, mode))
-        return g_orig60(self, dest);
+    {
+        void* orig = OriginalForObject(self);
+        AddHookObj(self, selfVt, orig, mode, 3);
+        Slot60Fn call = orig ? (Slot60Fn)orig : g_orig60;
+        return call ? call(self, dest) : nullptr;
+    }
 
-    SetCameraObject(self);               // scanner probes / locks / writes
-
-    // call the original compose function of THIS camera class
     void* orig = OriginalForObject(self);
-    Slot60Fn call = orig ? (Slot60Fn)orig : g_orig60;
-    if (!call) return g_orig60(self, dest);
-
-    float pitch = ScannerTiltRadians(mode);
-    if (pitch == 0.0f)
-        return call(self, dest);
-
-    // the look axis lives at camera+0x570
-    float* look = (float*)((char*)self + 0x570);
-    float saved[4];
-    if (!MemReadable(look, sizeof(saved)))
-        return g_orig60(self, dest);
-    memcpy(saved, look, sizeof(saved));
-
-    // the car's up vector lives at deeper-0x4E0 where
-    //   deeper = *(*(camera+0x48) + 0x76E0)
-    float up[3] = { 0.0f, 1.0f, 0.0f };
-    void* inner = nullptr;
-    if (MemReadable((const char*)self + 0x48, sizeof(void*)))
-        memcpy(&inner, (const char*)self + 0x48, sizeof(inner));
-    void* deeper = nullptr;
-    if (inner && MemReadable((const char*)inner + 0x76E0, sizeof(void*)))
-        memcpy(&deeper, (const char*)inner + 0x76E0, sizeof(deeper));
-    if (deeper && MemReadable((const char*)deeper - 0x4E0, sizeof(up)))
-        memcpy(up, (const char*)deeper - 0x4E0, sizeof(up));
-
-    // right = normalize(cross(look, up))
-    float rt[3] = {
-        look[1] * up[2] - look[2] * up[1],
-        look[2] * up[0] - look[0] * up[2],
-        look[0] * up[1] - look[1] * up[0]
-    };
-    float rl = sqrtf(rt[0] * rt[0] + rt[1] * rt[1] + rt[2] * rt[2]);
-    if (rl < 1e-5f) return g_orig60(self, dest);
-    rt[0] /= rl; rt[1] /= rl; rt[2] /= rl;
-
-    // rotate the look axis around the right vector by `pitch`
-    float ct = cosf(pitch), st = sinf(pitch);
-    float cr[3] = {
-        rt[1] * look[2] - rt[2] * look[1],
-        rt[2] * look[0] - rt[0] * look[2],
-        rt[0] * look[1] - rt[1] * look[0]
-    };
-    look[0] = look[0] * ct + cr[0] * st;
-    look[1] = look[1] * ct + cr[1] * st;
-    look[2] = look[2] * ct + cr[2] * st;
-
-    void* ret = call(self, dest);
-    memcpy(look, saved, sizeof(saved));   // restore - the game recomputes it next frame anyway
-    return ret;
+    AddHookObj(self, selfVt, orig, mode, 2);
+    return DriverComposeFast(self, dest, orig, mode);
 }
 
 // A camera vtable is a run of pointers into the game image. Validate hard

@@ -77,6 +77,7 @@ static uint32_t FloatBits(float f)
 
 struct SeatCand { const char* name; float y, z; };
 static std::map<uint32_t, std::vector<SeatCand>> s_seatXCands;
+static std::map<std::string, const char*> s_anchorLower;
 static std::map<std::string, std::array<float, 3>> s_carNameToLF;
 static std::map<std::string, std::array<float, 3>> s_carNameToRF;
 
@@ -108,7 +109,6 @@ static std::map<AnchorTriple, std::string> s_extraAnchorFull;
 // followed a successful file-hook identity promotion. Persists across
 // sessions so obscure cars we don't stock are identified forever.
 static std::map<AnchorTriple, std::string> s_learnedAnchors;
-static std::string s_learnedPath;
 
 // The identity the file hook resolved for this session's incoming car.
 // Used as a fallback when the camera anchor can't be resolved (suspension-
@@ -182,62 +182,108 @@ static void BuildExtraAnchorFull()
     s_extraAnchorFull[AnchorTriple{ 0x3eb4816fu, 0x3f1791ccu, 0xbf1f4640u }] = "NIS_FairladyZ_03";
 }
 
-static void BuildLearnedPath()
+static void ParseLearnedLine(const char* line, const char* fallbackName)
 {
-    if (!s_learnedPath.empty()) return;
-    std::string dir = ScannerDataDir(true);   // game folder preferred, else %LOCALAPPDATA%\FH6CamTool
-    if (dir.empty()) return;                  // caching disabled on read-only installs
-    std::string p = dir;
-    p += "\\fh6camtool_learned.txt";
-    s_learnedPath = p;
+    unsigned long x = 0, y = 0, z = 0;
+    char name[64] = {0};
+    int n = sscanf_s(line, "%08lx %08lx %08lx %63s", &x, &y, &z, name, _countof(name));
+    if (n == 4)
+    {
+        LearnedLock lk;
+        s_learnedAnchors[AnchorTriple{ (uint32_t)x, (uint32_t)y, (uint32_t)z }] = name;
+    }
+    else if (n == 3 && fallbackName && fallbackName[0])
+    {
+        LearnedLock lk;
+        s_learnedAnchors[AnchorTriple{ (uint32_t)x, (uint32_t)y, (uint32_t)z }] = fallbackName;
+    }
 }
 
 static void LoadLearnedAnchors()
 {
-    BuildLearnedPath();
-    if (s_learnedPath.empty()) return;
-    FILE* f = fopen(s_learnedPath.c_str(), "rb");
-    if (!f) return;
-    char line[256];
-    while (fgets(line, sizeof(line), f))
+    std::string dir = ScannerDataDir(true);
+    if (dir.empty()) return;
+
+    // 1) Legacy game-root file: load it and migrate every line into that car's
+    //    own mediapc\Cars\<Car>\fh6camtool_anchor.txt file.
+    const std::string legacy = dir + "\\fh6camtool_learned.txt";
+    bool hadLegacy = false;
+    FILE* f = fopen(legacy.c_str(), "rb");
+    if (f)
     {
-        unsigned long x = 0, y = 0, z = 0;
-        char name[64] = {0};
-        int n = sscanf_s(line, "%08lx %08lx %08lx %63s", &x, &y, &z, name, _countof(name));
-        if (n == 4)
+        hadLegacy = true;
+        char line[256];
+        while (fgets(line, sizeof(line), f))
         {
-            LearnedLock lk;
-            s_learnedAnchors[AnchorTriple{ (uint32_t)x, (uint32_t)y, (uint32_t)z }] = name;
+            ParseLearnedLine(line, nullptr);
+            unsigned long x = 0, y = 0, z = 0;
+            char name[64] = {0};
+            if (sscanf_s(line, "%08lx %08lx %08lx %63s", &x, &y, &z, name, _countof(name)) == 4)
+            {
+                const std::string target = ScannerCarDataPath(name, "fh6camtool_anchor.txt");
+                if (!target.empty())
+                {
+                    FILE* tf = fopen(target.c_str(), "ab");
+                    if (tf)
+                    {
+                        fprintf(tf, "%08lx %08lx %08lx %s\n", x, y, z, name);
+                        fclose(tf);
+                    }
+                }
+            }
         }
+        fclose(f);
     }
-    fclose(f);
+
+    // 2) Per-car anchor files in mediapc\Cars\<Car>\fh6camtool_anchor.txt.
+    const std::string carsDir = dir + "\\mediapc\\Cars";
+    WIN32_FIND_DATAA fd{};
+    HANDLE h = FindFirstFileA((carsDir + "\\*").c_str(), &fd);
+    if (h != INVALID_HANDLE_VALUE)
+    {
+        do
+        {
+            if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
+            if (strcmp(fd.cFileName, ".") == 0 || strcmp(fd.cFileName, "..") == 0) continue;
+            const std::string p = carsDir + "\\" + fd.cFileName + "\\fh6camtool_anchor.txt";
+            FILE* pf = fopen(p.c_str(), "rb");
+            if (!pf) continue;
+            char line[256];
+            while (fgets(line, sizeof(line), pf)) ParseLearnedLine(line, fd.cFileName);
+            fclose(pf);
+        } while (FindNextFileA(h, &fd));
+        FindClose(h);
+    }
+    if (hadLegacy) DeleteFileA(legacy.c_str());
+
     size_t learnedCount;
     {
         LearnedLock lk;
         learnedCount = s_learnedAnchors.size();
     }
     if (learnedCount)
-        SLog("scanner: loaded %zu learned anchor match(es) from fh6camtool_learned.txt\n", learnedCount);
+        SLog("scanner: loaded %zu learned anchor match(es) from per-car files\n", learnedCount);
 }
 
 static void LearnAnchor(uint32_t bits, float ay, float az, const char* name)
 {
-    BuildLearnedPath();
-    if (s_learnedPath.empty()) return;
+    if (!name || !name[0]) return;
     AnchorTriple key;
     key.x = bits; key.y = FloatBits(ay); key.z = FloatBits(az);
     {
         LearnedLock lk;
         if (s_learnedAnchors.find(key) != s_learnedAnchors.end()) return;
-        s_learnedAnchors[key] = name ? name : "";
+        s_learnedAnchors[key] = name;
     }
-    FILE* f = fopen(s_learnedPath.c_str(), "ab");
+    const std::string path = ScannerCarDataPath(name, "fh6camtool_anchor.txt");
+    if (path.empty()) return;
+    FILE* f = fopen(path.c_str(), "ab");
     if (!f)
     {
-        SLog("scanner: could not append learned anchor to %s (err=%lu)\n", s_learnedPath.c_str(), GetLastError());
+        SLog("scanner: could not append learned anchor to %s (err=%lu)\n", path.c_str(), GetLastError());
         return;
     }
-    fprintf(f, "%08lx %08lx %08lx %s\n", (unsigned long)key.x, (unsigned long)key.y, (unsigned long)key.z, name ? name : "?");
+    fprintf(f, "%08lx %08lx %08lx %s\n", (unsigned long)key.x, (unsigned long)key.y, (unsigned long)key.z, name);
     fclose(f);
 }
 
@@ -251,8 +297,34 @@ static void BuildSeatXMap()
         s_seatXCands[FloatBits(s.rfX)].push_back(SeatCand{ s.name, s.rfY, s.rfZ });
         s_carNameToLF[s.name] = { s.lfX, s.lfY, s.lfZ };
         s_carNameToRF[s.name] = { s.rfX, s.rfY, s.rfZ };
+        std::string lower;
+        lower.reserve(strlen(s.name));
+        for (const char* p = s.name; *p; ++p) lower += (char)tolower((unsigned char)*p);
+        s_anchorLower[lower] = s.name;
     }
     SLog("scanner: seat map built, %zu distinct seatCam X values (LF+RF)\n", s_seatXCands.size());
+}
+
+// Canonical anchor-table spelling of a car id, using the lowercase lookup
+// built once in BuildSeatXMap (avoids allocating/lowercasing every anchor on
+// each call). Falls back to the input when the car is not in the catalog.
+static const char* CanonicalAnchorName(const char* name)
+{
+    if (!name || !name[0]) return name;
+    if (!s_anchorLower.empty())
+    {
+        char lower[64];
+        size_t n = 0;
+        for (; name[n] && n + 1 < sizeof(lower); n++)
+            lower[n] = (char)tolower((unsigned char)name[n]);
+        lower[n] = 0;
+        auto it = s_anchorLower.find(lower);
+        if (it != s_anchorLower.end()) return it->second;
+        return name;
+    }
+    for (size_t a = 0; a < kSeatAnchorCount; a++)
+        if (_stricmp(kSeatAnchors[a].name, name) == 0) return kSeatAnchors[a].name;
+    return name;
 }
 
 // Resolve an anchor to a car.
@@ -674,18 +746,12 @@ void ScannerReadCameraMode(void* obj, char* out, size_t cap)
     // at +0xC0/+0xC8; the cockpit instance leaves them zero.
     if (strcmp(out, "Driver") == 0)
     {
-        MEMORY_BASIC_INFORMATION mbiC0{}, mbiC8{};
-        const char* pC0 = (const char*)obj + 0xC0;
-        const char* pC8 = (const char*)obj + 0xC8;
-        const bool okC0 = VirtualQuery(pC0, &mbiC0, sizeof(mbiC0)) != 0 &&
-                          mbiC0.State == MEM_COMMIT &&
-                          !(mbiC0.Protect & (PAGE_GUARD | PAGE_NOACCESS));
-        const bool okC8 = VirtualQuery(pC8, &mbiC8, sizeof(mbiC8)) != 0 &&
-                          mbiC8.State == MEM_COMMIT &&
-                          !(mbiC8.Protect & (PAGE_GUARD | PAGE_NOACCESS));
+        // Object is a live Driver camera (caller is composing it / the scanner
+        // already locked it), so a direct read inside the object is safe. The
+        // old VirtualQuery pair ran 1-2 times per compose for nothing.
         uint32_t c0 = 0, c8 = 0;
-        if (okC0) memcpy(&c0, pC0, sizeof(c0));
-        if (okC8) memcpy(&c8, pC8, sizeof(c8));
+        memcpy(&c0, (const char*)obj + 0xC0, sizeof(c0));
+        memcpy(&c8, (const char*)obj + 0xC8, sizeof(c8));
         strcpy_s(out, cap, (c0 != 0 || c8 != 0) ? "Dash" : "Cockpit");
     }
 }
@@ -1032,10 +1098,7 @@ static std::string SettingsKey(const char* car, const char* mode)
 // Pretty name for the panel: the table's spelling when it is a known car.
 static const char* PrettyForCar(const char* name)
 {
-    if (!name || !name[0]) return name;
-    for (size_t a = 0; a < kSeatAnchorCount; a++)
-        if (_stricmp(kSeatAnchors[a].name, name) == 0) return kSeatAnchors[a].name;
-    return name;
+    return CanonicalAnchorName(name);
 }
 
 static char  s_car[64] = "?";
@@ -1203,11 +1266,13 @@ static bool WriteModeOffset(ModeState& st, void* obj,
     out[1] = st.base[1] + oy - eby;
     out[2] = st.base[2] + oz - ebz;
     out[3] = st.base[3];
-    // Diagnostic: log only when we actually CHANGE the camera (throttled).
-    // If this stays silent with zero offsets, the tool is not moving the camera.
-    if (fabsf(out[0] - cur[0]) > 1e-6f || fabsf(out[1] - cur[1]) > 1e-6f ||
-        fabsf(out[2] - cur[2]) > 1e-6f)
+    const bool changed = fabsf(out[0] - cur[0]) > 1e-7f ||
+                         fabsf(out[1] - cur[1]) > 1e-7f ||
+                         fabsf(out[2] - cur[2]) > 1e-7f ||
+                         fabsf(out[3] - cur[3]) > 1e-7f;
+    if (changed)
     {
+        // Diagnostic: log only when we actually CHANGE the camera (throttled).
         static DWORD s_dbgAt = 0;
         if (GetTickCount() - s_dbgAt > 1000)
         {
@@ -1218,11 +1283,13 @@ static bool WriteModeOffset(ModeState& st, void* obj,
                  (double)ox, (double)oy, (double)oz,
                  (double)ebx, (double)eby, (double)ebz);
         }
+        memcpy((char*)obj + kOffCarBase, out, sizeof(out));
+        UpdateDriverTableEntry(mi, car, out);
     }
-    memcpy((char*)obj + kOffCarBase, out, sizeof(out));
+    // Always refresh our last-written marker (after a game re-seed base=cur,
+    // out may equal cur while the marker is still the old value).
     memcpy(st.written, out, sizeof(st.written));
-    UpdateDriverTableEntry(mi, car, out);
-    return true;
+    return changed;
 }
 
 // Remove a bake the game has already loaded from the live camera, so RESET
@@ -1299,6 +1366,46 @@ static void CaptureLoadedBake(void* obj, const char* car, const char* mode, int 
     memcpy(s_modeBakeLoaded[mi], bake, sizeof(bake));
 }
 
+// Per-thread cache of the active (car, mode) settings so the per-compose hot
+// path does not build std::string keys and lock the settings map every frame.
+// Invalidated by s_settingsGen (any settings or bake change increments it).
+struct DrvSettingsCache
+{
+    char car[64];
+    char mode[32];
+    unsigned long long gen;
+    float ox, oy, oz, tilt;
+    float bx, by, bz;
+    bool valid;
+};
+static thread_local DrvSettingsCache s_drvSetCache = {};
+
+static void GetDriverSettingsCached(const char* car, const char* mode,
+                                    float* ox, float* oy, float* oz, float* tilt,
+                                    float* bx, float* by, float* bz)
+{
+    const unsigned long long gen = s_settingsGen.load(std::memory_order_acquire);
+    DrvSettingsCache& c = s_drvSetCache;
+    if (!c.valid || c.gen != gen || strcmp(c.car, car) != 0 || strcmp(c.mode, mode) != 0)
+    {
+        c.ox = c.oy = c.oz = c.tilt = 0.0f;
+        c.bx = c.by = c.bz = 0.0f;
+        ScannerSettingsGet(car, mode, &c.ox, &c.oy, &c.oz, &c.tilt);
+        ScannerSettingsBakedGet(car, mode, &c.bx, &c.by, &c.bz, nullptr, nullptr);
+        strncpy_s(c.car, sizeof(c.car), car, _TRUNCATE);
+        strncpy_s(c.mode, sizeof(c.mode), mode, _TRUNCATE);
+        c.gen = gen;
+        c.valid = true;
+    }
+    if (ox) *ox = c.ox;
+    if (oy) *oy = c.oy;
+    if (oz) *oz = c.oz;
+    if (tilt) *tilt = c.tilt;
+    if (bx) *bx = c.bx;
+    if (by) *by = c.by;
+    if (bz) *bz = c.bz;
+}
+
 // Apply (car, mode) offsets to a driver camera object: bind-bake capture,
 // settings lookup, locked WriteModeOffset. Called only from the compose
 // hook (SetCameraObject) - see the no-spin-writer note below DriverWriter-
@@ -1316,8 +1423,7 @@ static void ApplyDriverOffsets(void* obj, const char* car, const char* mode, boo
 
     float ox = 0.0f, oy = 0.0f, oz = 0.0f, tilt = 0.0f;
     float bx = 0.0f, by = 0.0f, bz = 0.0f;
-    ScannerSettingsGet(car, mode, &ox, &oy, &oz, &tilt);
-    ScannerSettingsBakedGet(car, mode, &bx, &by, &bz, nullptr, nullptr);
+    GetDriverSettingsCached(car, mode, &ox, &oy, &oz, &tilt, &bx, &by, &bz);
 
     if (!s_modeLockReady) { InitializeCriticalSection(&s_modeLock); s_modeLockReady = true; }
     EnterCriticalSection(&s_modeLock);
@@ -1351,13 +1457,13 @@ static DWORD WINAPI DriverHoldThread(LPVOID)
         // the 3 ms polling so it costs ~nothing while the table is active.
         if (s_drvBaseTable)
         {
-            Sleep(50);
+            Sleep(200);
             continue;
         }
         void* obj = s_camObj.load();
         bool fresh = obj && s_camLocked &&
                      (GetTickCount() - s_lastHookTick.load(std::memory_order_relaxed)) < 100;
-        if (!fresh) { Sleep(3); continue; }
+        if (!fresh) { Sleep(16); continue; }
 
         const uint32_t gen = ScannerCarGen();
         if (gen != holdGen)
@@ -1378,7 +1484,7 @@ static DWORD WINAPI DriverHoldThread(LPVOID)
         if (!car[0] || strcmp(car, "?") == 0 || strcmp(car, "(unknown)") == 0 ||
             !(incoming || s_carCertain.load()))
         {
-            Sleep(3);
+            Sleep(16);
             continue;
         }
 
@@ -1462,28 +1568,41 @@ static bool ReadCameraBoundCarId(void* obj, char* out, size_t cap)
 
 void SetCameraObject(void* obj)
 {
-    s_lastHookTick.store(GetTickCount(), std::memory_order_relaxed);
-
-    // Which camera class is this? The class name lives inside the object.
     char mode[32] = {0};
     ScannerReadCameraMode(obj, mode, sizeof(mode));
+    ScannerSetCameraObjectEx(obj, mode);
+}
+
+void ScannerSetCameraObjectEx(void* obj, const char* modeIn)
+{
+    s_lastHookTick.store(GetTickCount(), std::memory_order_relaxed);
+
+    // Which camera class is this? The hook caches this per object; direct
+    // callers fall back to reading the class tag.
+    char mode[32] = {0};
+    if (modeIn && modeIn[0]) strncpy_s(mode, sizeof(mode), modeIn, _TRUNCATE);
+    else ScannerReadCameraMode(obj, mode, sizeof(mode));
     bool anchorCertain = false;
 
     // The game's own camera->vehicle binding is authoritative identity in every
     // view (including a driver view before any chase view has been entered).
+    // Only the interior Driver cameras carry this binding.
+    const bool interiorMode = (strcmp(mode, "Dash") == 0 || strcmp(mode, "Cockpit") == 0);
     char boundId[48] = {0};
-    const bool haveBoundId = ReadCameraBoundCarId(obj, boundId, sizeof(boundId));
-    if (haveBoundId)
-        ScannerSetCarFromToken(boundId);
+    bool haveBoundId = false;
+    if (interiorMode)
+    {
+        haveBoundId = ReadCameraBoundCarId(obj, boundId, sizeof(boundId));
+        if (haveBoundId) ScannerNoteBoundCarId(boundId);
+    }
 
     // The interior cameras (Dash and Cockpit, both tagged "Driver" by the
     // game) carry the seat anchor that identifies the car. Other classes come
     // and go with the view. This anchor is the authoritative car identity in
     // driver views: it changes the instant the new car's camera composes after
     // a swap, so it is re-evaluated on every compose (the log line is still
-    // throttled to anchor changes). Never rely on a cached object/seat to
-    // suppress the identity write - a single missed reassert left the wrong
-    // car on screen until another camera class happened to compose.
+    // throttled to anchor changes). Once an anchor has been resolved as certain
+    // for this object, the unchanged hot path skips the map lookup entirely.
     {
         float sx=0,sy=0,sz=0;
         memcpy(&sx,(char*)obj+kOffSeat,4);
@@ -1494,39 +1613,50 @@ void SetCameraObject(void* obj)
             fabsf(sz)>0.02f && fabsf(sz)<1.6f)
         {
             const uint32_t bits = FloatBits(sx);
-            bool certain = false;
-            const char* matched = ResolveCar(bits, sy, sz, &certain);
-            // A tie-break corroborated by the camera binding (s_bindCar, set
-            // from ScannerSetCarFromToken above) is two independent signals
-            // agreeing. Learn this PC's live eye anchor for the car so future
-            // composes resolve it directly from the anchor as well.
-            if (matched && !certain && s_bindCar[0] &&
-                _stricmp(matched, s_bindCar) == 0)
-            {
-                certain = true;
-                LearnAnchor(bits, sy, sz, matched);
-            }
             static void* s_lastAnchorObj = nullptr;
             static uint32_t s_lastAnchorBits = 0;
             static float s_lastAnchorY = 0, s_lastAnchorZ = 0;
-            if (obj != s_lastAnchorObj || bits != s_lastAnchorBits ||
-                fabsf(sy - s_lastAnchorY) > 1e-4f || fabsf(sz - s_lastAnchorZ) > 1e-4f)
-            {
-                SLog("scanner: ANCHOR compose '%s' tag='%.10s' seat=(%.5f,%.5f,%.5f) -> %s%s\n",
-                     mode, (const char*)obj+kOffDriverTag, sx,sy,sz,
-                     matched ? matched : "(no match)", certain ? "" : " (tie-break)");
-                s_lastAnchorObj = obj; s_lastAnchorBits = bits;
-                s_lastAnchorY = sy; s_lastAnchorZ = sz;
-            }
-            // Only an UNAMBIGUOUS anchor may name the car. Tie-breaks are
-            // what made the old identity flip between cars.
-            if (matched && certain)
+            static bool s_lastAnchorCertain = false;
+            const bool sameAnchor =
+                obj == s_lastAnchorObj && bits == s_lastAnchorBits &&
+                fabsf(sy - s_lastAnchorY) <= 1e-4f && fabsf(sz - s_lastAnchorZ) <= 1e-4f;
+            if (sameAnchor && s_lastAnchorCertain)
             {
                 anchorCertain = true;
-                // In a chase view the chase camera's own car-id binding is
-                // authoritative (ScannerSetCarFromAnchor also guards this).
-                if (!ScannerCameraCarActive())
-                    ScannerSetCarFromAnchor(bits, sy, sz);
+            }
+            else
+            {
+                bool certain = false;
+                const char* matched = ResolveCar(bits, sy, sz, &certain);
+                // A tie-break corroborated by the camera binding (s_bindCar, set
+                // from ScannerSetCarFromToken above) is two independent signals
+                // agreeing. Learn this PC's live eye anchor for the car so future
+                // composes resolve it directly from the anchor as well.
+                if (matched && !certain && s_bindCar[0] &&
+                    _stricmp(matched, s_bindCar) == 0)
+                {
+                    certain = true;
+                    LearnAnchor(bits, sy, sz, matched);
+                }
+                if (!sameAnchor)
+                {
+                    SLog("scanner: ANCHOR compose '%s' tag='%.10s' seat=(%.5f,%.5f,%.5f) -> %s%s\n",
+                         mode, (const char*)obj+kOffDriverTag, sx,sy,sz,
+                         matched ? matched : "(no match)", certain ? "" : " (tie-break)");
+                }
+                s_lastAnchorObj = obj; s_lastAnchorBits = bits;
+                s_lastAnchorY = sy; s_lastAnchorZ = sz;
+                s_lastAnchorCertain = (matched && certain);
+                // Only an UNAMBIGUOUS anchor may name the car. Tie-breaks are
+                // what made the old identity flip between cars.
+                if (matched && certain)
+                {
+                    anchorCertain = true;
+                    // In a chase view the chase camera's own car-id binding is
+                    // authoritative (ScannerSetCarFromAnchor also guards this).
+                    if (!ScannerCameraCarActive())
+                        ScannerSetCarFromAnchor(bits, sy, sz);
+                }
             }
         }
     }
@@ -1545,26 +1675,26 @@ void SetCameraObject(void* obj)
     bool incoming = false;
     ResolveActiveCar(car, sizeof(car), &incoming);
     const bool allowEv = incoming || anchorCertain || s_carCertain.load();
+    // Switch-entry diagnostic: capture the "before" fields only when this is a
+    // newly composed camera object, not on every frame.
+    static void* s_entryObj = nullptr;
+    const bool newEntry = (obj != s_entryObj);
     float fieldBefore[4] = {0,0,0,0};
-    memcpy(fieldBefore, (char*)obj + kOffCarBase, sizeof(fieldBefore));
-    ApplyDriverOffsets(obj, car, mode, allowEv);
-
-    // Switch-entry diagnostic: one line per newly composed camera object.
-    // Shows whether the first compose after a switch wrote the edited
-    // value (fieldAfter == offset applied) or was gated/late (flash).
+    if (newEntry)
     {
-        static void* s_entryObj = nullptr;
-        if (obj != s_entryObj)
-        {
-            s_entryObj = obj;
-            float fa[4] = {0,0,0,0};
-            memcpy(fa, (char*)obj + kOffCarBase, sizeof(fa));
-            SLog("scanner: driver entry obj=%p mode=%s car=%s incoming=%d anchorCertain=%d carCertain=%d editable=%d allow=%d fieldBefore=(%.4f,%.4f,%.4f) fieldAfter=(%.4f,%.4f,%.4f)\n",
-                 obj, mode, car, (int)incoming, (int)anchorCertain,
-                 (int)s_carCertain.load(), (int)s_camEditable.load(), (int)allowEv,
-                 (double)fieldBefore[0], (double)fieldBefore[1], (double)fieldBefore[2],
-                 (double)fa[0], (double)fa[1], (double)fa[2]);
-        }
+        s_entryObj = obj;
+        memcpy(fieldBefore, (char*)obj + kOffCarBase, sizeof(fieldBefore));
+    }
+    ApplyDriverOffsets(obj, car, mode, allowEv);
+    if (newEntry)
+    {
+        float fa[4] = {0,0,0,0};
+        memcpy(fa, (char*)obj + kOffCarBase, sizeof(fa));
+        SLog("scanner: driver entry obj=%p mode=%s car=%s incoming=%d anchorCertain=%d carCertain=%d editable=%d allow=%d fieldBefore=(%.4f,%.4f,%.4f) fieldAfter=(%.4f,%.4f,%.4f)\n",
+             obj, mode, car, (int)incoming, (int)anchorCertain,
+             (int)s_carCertain.load(), (int)s_camEditable.load(), (int)allowEv,
+             (double)fieldBefore[0], (double)fieldBefore[1], (double)fieldBefore[2],
+             (double)fa[0], (double)fa[1], (double)fa[2]);
     }
 }
 // --- car re-identification (runs at ~1 Hz from a worker thread) ---
@@ -1882,13 +2012,13 @@ static DWORD WINAPI ScanWorker(LPVOID)
             s_camEditable.store(false);
             // When the overlay is hidden, pause longer between loops so
             // the thread does not wake 50×/s doing nothing.
-            Sleep(g_overlayOn ? 20 : 200);
+            Sleep(g_overlayOn ? 40 : 250);
             continue;
         }
 
         // When the overlay is visible, keep the base loop responsive;
         // when hidden, stretch the interval to reduce CPU wakeups.
-        Sleep(g_overlayOn ? 20 : 200);
+        Sleep(g_overlayOn ? 40 : 250);
     }
     return 0;
 }
@@ -2108,6 +2238,109 @@ std::string ScannerDataDir(bool create)
 }
 
 // ---------------------------------------------------------------------------
+// Per-car data files live inside the car's own folder under mediapc\Cars:
+//   <data dir>\mediapc\Cars\<Car>\fh6camtool_car.txt
+//   <data dir>\mediapc\Cars\<Car>\fh6camtool_bake.txt
+//   <data dir>\mediapc\Cars\<Car>\fh6camtool_chase.txt
+// Nothing car-specific is written to the game's main folder any more.
+// ---------------------------------------------------------------------------
+static std::string LowerAsciiCar(const std::string& s)
+{
+    std::string r = s;
+    for (size_t i = 0; i < r.size(); i++)
+        if (r[i] >= 'A' && r[i] <= 'Z') r[i] = (char)(r[i] - 'A' + 'a');
+    return r;
+}
+
+std::string ScannerCarDataPath(const char* car, const char* fileName)
+{
+    if (!car || !car[0] || !fileName || !fileName[0]) return std::string();
+    if (strcmp(car, "?") == 0 || strcmp(car, "(unknown)") == 0) return std::string();
+    std::string dir = ScannerDataDir(true);
+    if (dir.empty()) return std::string();
+    const char* canon = CanonicalAnchorName(car);
+    char folder[80];
+    size_t n = 0;
+    for (const char* p = canon; p && *p && n + 1 < sizeof(folder); ++p)
+    {
+        const char c = *p;
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+            (c >= '0' && c <= '9') || c == '_' || c == '-')
+            folder[n++] = c;
+        else
+            return std::string();
+    }
+    if (n == 0) return std::string();
+    folder[n] = 0;
+    std::string base = dir + "\\mediapc";
+    CreateDirectoryA(base.c_str(), nullptr);
+    base += "\\Cars";
+    CreateDirectoryA(base.c_str(), nullptr);
+    std::string carDir = base + "\\" + folder;
+    CreateDirectoryA(carDir.c_str(), nullptr);
+    return carDir + "\\" + fileName;
+}
+
+// Recover the lowercase car token from a per-car data file path. Handles both
+// the new mediapc\Cars\<Car>\<generic name> layout and a legacy root file
+// named "<legacyPrefix><car>.txt".
+std::string ScannerCarFromCarFilePath(const std::string& path, const char* legacyPrefix)
+{
+    const size_t slash = path.find_last_of("\\/");
+    const std::string name = (slash == std::string::npos) ? path : path.substr(slash + 1);
+    const size_t plen = legacyPrefix ? strlen(legacyPrefix) : 0;
+    if (plen && name.compare(0, plen, legacyPrefix) == 0)
+    {
+        std::string car = name.substr(plen);
+        const size_t dot = car.rfind(".txt");
+        if (dot != std::string::npos) car = car.substr(0, dot);
+        return LowerAsciiCar(car);
+    }
+    if (slash == std::string::npos) return std::string();
+    const size_t prev = path.find_last_of("\\/", slash - 1);
+    const size_t start = (prev == std::string::npos) ? 0 : prev + 1;
+    return LowerAsciiCar(path.substr(start, slash - start));
+}
+
+// Move legacy game-root files "<legacyPrefix><car>.txt" into each car's own
+// mediapc\Cars\<Car>\ folder as <newName>. Safe to call repeatedly.
+void ScannerMigrateLegacyCarFiles(const char* legacyPrefix, const char* newName)
+{
+    if (!legacyPrefix || !legacyPrefix[0] || !newName || !newName[0]) return;
+    std::string dir = ScannerDataDir(true);
+    if (dir.empty()) return;
+    std::string glob = dir + "\\" + legacyPrefix + "*.txt";
+    WIN32_FIND_DATAA fd{};
+    HANDLE h = FindFirstFileA(glob.c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) return;
+    const size_t plen = strlen(legacyPrefix);
+    do
+    {
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+        std::string name = fd.cFileName;
+        const size_t dot = name.rfind(".txt");
+        if (dot == std::string::npos || dot <= plen) continue;
+        const std::string car = name.substr(plen, dot - plen);
+        if (car.empty()) continue;
+        const std::string target = ScannerCarDataPath(car.c_str(), newName);
+        if (target.empty()) continue;
+        const std::string src = dir + "\\" + name;
+        if (GetFileAttributesA(target.c_str()) == INVALID_FILE_ATTRIBUTES)
+        {
+            if (!MoveFileExA(src.c_str(), target.c_str(), MOVEFILE_REPLACE_EXISTING))
+                SLog("scanner: could not migrate %s -> %s (err=%lu)\n",
+                     src.c_str(), target.c_str(), GetLastError());
+        }
+        else
+        {
+            // A newer per-car file already exists: drop the stale root copy.
+            DeleteFileA(src.c_str());
+        }
+    } while (FindNextFileA(h, &fd));
+    FindClose(h);
+}
+
+// ---------------------------------------------------------------------------
 // Public API
 // ---------------------------------------------------------------------------
 bool ScannerInit(FILE* log)
@@ -2118,6 +2351,9 @@ bool ScannerInit(FILE* log)
     BuildExtraAnchors();
     BuildExtraAnchorFull();
     ScannerEnsureMediappcCarsDir();   // create <module>\mediapc\Cars if missing
+    ScannerMigrateLegacyCarFiles("fh6camtool_car_", "fh6camtool_car.txt");
+    ScannerMigrateLegacyCarFiles("fh6camtool_bake_", "fh6camtool_bake.txt");
+    ScannerMigrateLegacyCarFiles("fh6camtool_chase_", "fh6camtool_chase.txt");
     return true;
 }
 
@@ -2168,17 +2404,19 @@ bool ScannerSettingsGet(const char* car, const char* mode, float* x, float* y, f
     return found;
 }
 
+void ScannerNoteBoundCarId(const char* token)
+{
+    if (!token || !token[0]) return;
+    if (s_bindCar[0] && _stricmp(s_bindCar, token) == 0 &&
+        s_carCertain.load(std::memory_order_relaxed))
+        return;
+    ScannerSetCarFromToken(token);
+}
+
 void ScannerSetCarFromToken(const char* token)
 {
     if (!token || !token[0]) return;
-    const char* pretty = nullptr;
-    for (size_t a = 0; a < kSeatAnchorCount; a++)
-    {
-        std::string n = kSeatAnchors[a].name;
-        for (size_t i = 0; i < n.size(); i++) if (n[i] >= 'A' && n[i] <= 'Z') n[i] = (char)(n[i] + 32);
-        if (n == token) { pretty = kSeatAnchors[a].name; break; }
-    }
-    if (!pretty) pretty = token;   // DLC car with no anchor still has a name
+    const char* pretty = CanonicalAnchorName(token);   // DLC car -> token itself
     const char* carName = PrettyForCar(pretty);
     // Remember the authoritative car id the chase camera bound even if the
     // displayed name already matches: the driver-camera path uses it to
@@ -2351,9 +2589,7 @@ static std::string SettingsFilePath()
 }
 static std::string CarSettingsPath(const std::string& carLower)
 {
-    std::string dir = ScannerDataDir(true);
-    if (dir.empty()) return std::string();
-    return dir + "\\fh6camtool_car_" + carLower + ".txt";
+    return ScannerCarDataPath(carLower.c_str(), "fh6camtool_car.txt");
 }
 static std::string LowerAsciiStr(const std::string& s)
 {
@@ -2381,20 +2617,37 @@ static bool WriteWholeFileBytes(const std::string& path, const std::string& data
     fclose(f);
     return ok;
 }
-// Every fh6camtool_car_*.txt in the data dir (sorted for a stable load order).
+// Every per-car settings file: mediapc\Cars\<Car>\fh6camtool_car.txt, plus
+// any legacy root file that could not be migrated (sorted for stable order).
 static std::vector<std::string> ListCarSettingsFiles(const std::string& dir)
 {
     std::vector<std::string> out;
-    const std::string glob = dir + "\\fh6camtool_car_*.txt";
+    const std::string carsDir = dir + "\\mediapc\\Cars";
     WIN32_FIND_DATAA fd{};
-    HANDLE h = FindFirstFileA(glob.c_str(), &fd);
-    if (h == INVALID_HANDLE_VALUE) return out;
-    do
+    HANDLE h = FindFirstFileA((carsDir + "\\*").c_str(), &fd);
+    if (h != INVALID_HANDLE_VALUE)
     {
-        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
-        out.push_back(dir + "\\" + fd.cFileName);
-    } while (FindNextFileA(h, &fd));
-    FindClose(h);
+        do
+        {
+            if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
+            if (strcmp(fd.cFileName, ".") == 0 || strcmp(fd.cFileName, "..") == 0) continue;
+            const std::string p = carsDir + "\\" + fd.cFileName + "\\fh6camtool_car.txt";
+            if (GetFileAttributesA(p.c_str()) != INVALID_FILE_ATTRIBUTES) out.push_back(p);
+        } while (FindNextFileA(h, &fd));
+        FindClose(h);
+    }
+    // Legacy root leftovers (normally migrated at startup; keep loading them
+    // if a move failed so no data is lost).
+    h = FindFirstFileA((dir + "\\fh6camtool_car_*.txt").c_str(), &fd);
+    if (h != INVALID_HANDLE_VALUE)
+    {
+        do
+        {
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+            out.push_back(dir + "\\" + fd.cFileName);
+        } while (FindNextFileA(h, &fd));
+        FindClose(h);
+    }
     std::sort(out.begin(), out.end());
     return out;
 }
@@ -2407,7 +2660,16 @@ static std::string LastCarFilePath()
 {
     std::string dir = ScannerDataDir(true);
     if (dir.empty()) return std::string();
-    return dir + "\\fh6camtool_lastcar.txt";
+    std::string base = dir + "\\mediapc";
+    CreateDirectoryA(base.c_str(), nullptr);
+    base += "\\Cars";
+    CreateDirectoryA(base.c_str(), nullptr);
+    const std::string p = base + "\\fh6camtool_lastcar.txt";
+    const std::string legacy = dir + "\\fh6camtool_lastcar.txt";
+    if (GetFileAttributesA(p.c_str()) == INVALID_FILE_ATTRIBUTES &&
+        GetFileAttributesA(legacy.c_str()) != INVALID_FILE_ATTRIBUTES)
+        MoveFileExA(legacy.c_str(), p.c_str(), MOVEFILE_REPLACE_EXISTING);
+    return p;
 }
 static void SaveLastCar(const char* car)
 {
@@ -2597,15 +2859,10 @@ void ScannerSettingsSave()
     // Cars no longer in the map (RESET / forgotten) lose their file, so a
     // reset car is stock on disk as well as in memory.
     const std::vector<std::string> files = ListCarSettingsFiles(dir);
-    const std::string prefix = "fh6camtool_car_";
     for (size_t i = 0; i < files.size(); i++)
     {
-        const std::string name = files[i].substr(files[i].find_last_of("\\/") + 1);
-        if (name.compare(0, prefix.size(), prefix) != 0) continue;
-        std::string car = name.substr(prefix.size());
-        const size_t dot = car.rfind(".txt");
-        if (dot != std::string::npos) car = car.substr(0, dot);
-        if (byCar.find(LowerAsciiStr(car)) == byCar.end())
+        const std::string car = ScannerCarFromCarFilePath(files[i], "fh6camtool_car_");
+        if (!car.empty() && byCar.find(car) == byCar.end())
             DeleteFileA(files[i].c_str());
     }
 
@@ -2827,8 +3084,8 @@ float ScannerTiltRadians(const char* mode)
     bool incoming = false;
     ResolveActiveCar(car, sizeof(car), &incoming);
     if (!car[0]) return 0.0f;
-    float x = 0, y = 0, z = 0, tilt = 0;
-    ScannerSettingsGet(car, mode, &x, &y, &z, &tilt);
+    float tilt = 0;
+    GetDriverSettingsCached(car, mode, nullptr, nullptr, nullptr, &tilt, nullptr, nullptr, nullptr);
     return tilt * kDeg2Rad;
 }
 

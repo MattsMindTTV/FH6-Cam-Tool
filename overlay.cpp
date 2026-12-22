@@ -841,8 +841,10 @@ static void ChaseApplyCore(int s, uintptr_t obj, bool force)
     s_wantY[s] = s_stockY[s] + s_deltaY[s];
     s_wantZ[s] = s_stockZ[s] + s_deltaZ[s];
     s_wantT[s] = s_stockT[s] + s_deltaT[s];
-    if (moved && s_baseTable == 0 && (s_tableStockKnown[0] || s_tableStockKnown[1]))
-        InterlockedExchange(&s_tableScanReq, 1);
+    // Do not re-arm the table scan here: this runs at 60 Hz, so re-arming on
+    // every tick turned a failed chase-triplet scan into a ~4 GB full-memory
+    // sweep every cooldown period for the rest of the session. Activation /
+    // car-change / driver-compose events already arm scans when relevant.
     ChaseSyncBaseTable();
     (void)obj;
 }
@@ -1203,9 +1205,16 @@ static bool ChaseBaseTableCandidateValid(uintptr_t p, int knownVariant,
         }
     }
     // Base of the driver block is a zero run at +0x20..+0x28; the triplets
-    // after it must be sane camera offsets.
+    // after it must be sane camera offsets. The Hood slot (f11..f13) is a real
+    // hood camera: centered laterally, above the car, forward (negative Z).
     if (fabsf(f[8]) > 1e-5f || fabsf(f[9]) > 1e-5f || fabsf(f[10]) > 1e-5f)
         return false;
+    if (!std::isfinite(f[11]) || !std::isfinite(f[12]) || !std::isfinite(f[13]))
+        return false;
+    if (fabsf(f[11]) > 0.10f || f[12] < 0.05f || f[12] > 0.70f ||
+        f[13] > -0.10f || f[13] < -1.30f)
+        return false;
+    if (fabsf(f[14]) > 1e-5f) return false;
     for (int k = 12; k < 16; k++)
         if (!std::isfinite(f[k]) || fabsf(f[k]) > 20.0f) return false;
     return true;
@@ -1293,8 +1302,11 @@ static bool ChaseBaseTableDriverCandidateValid(uintptr_t p, int slot,
             return false;
     float f[24] = {};
     if (!ChaseRead((void*)p, f, sizeof(f))) return false;
-    if (fabsf(f[slot + 0] - sx) > 1e-3f || fabsf(f[slot + 1] - sy) > 1e-3f ||
-        fabsf(f[slot + 2] - sz) > 1e-3f)
+    // The live camera field is copied from this table entry, so it must match
+    // tightly. The old 1e-3 tolerance let unrelated structs through (e.g.
+    // 0.0396 vs 0.04) and patching those crashed the game.
+    if (fabsf(f[slot + 0] - sx) > 1e-4f || fabsf(f[slot + 1] - sy) > 1e-4f ||
+        fabsf(f[slot + 2] - sz) > 1e-4f)
         return false;
     // Follow Low / Follow High triplets and their zero pads.
     for (int k = 0; k < 3; k++)
@@ -1335,6 +1347,14 @@ static bool ChaseBaseTableDriverCandidateValid(uintptr_t p, int slot,
         }
         if (mag < 0.005f) return false;
     }
+    // Hood camera geometry: centered laterally, above the car, forward of the
+    // driver. Observed across cars: (0, ~0.17..0.20, ~-0.45..-0.63); bounds are
+    // deliberately generous. This rejects unrelated heap windows whose floats
+    // coincidentally resemble the scanned mode triplet.
+    if (fabsf(f[11]) > 0.10f || f[12] < 0.05f || f[12] > 0.70f ||
+        f[13] > -0.10f || f[13] < -1.30f)
+        return false;
+    if (fabsf(f[14]) > 1e-5f || fabsf(f[21]) > 1e-5f) return false;
     return true;
 }
 
@@ -1371,9 +1391,9 @@ static uintptr_t ChaseScanForDriverBaseTable(int slot, float sx, float sy, float
                 for (size_t i = 0; i + 0x60 <= got; i += 4)
                 {
                     const float* f = (const float*)(buf.data() + i);
-                    if (fabsf(f[slot + 0] - sx) <= 1e-3f &&
-                        fabsf(f[slot + 1] - sy) <= 1e-3f &&
-                        fabsf(f[slot + 2] - sz) <= 1e-3f)
+                    if (fabsf(f[slot + 0] - sx) <= 1e-4f &&
+                        fabsf(f[slot + 1] - sy) <= 1e-4f &&
+                        fabsf(f[slot + 2] - sz) <= 1e-4f)
                     {
                         const uintptr_t cand = (uintptr_t)(p + o + i);
                         rawHits++;
@@ -1399,6 +1419,10 @@ static uintptr_t ChaseScanForDriverBaseTable(int slot, float sx, float sy, float
                             }
                             if (mag < 0.005f) pre = false;
                         }
+                        if (pre && (fabsf(f[11]) > 0.10f || f[12] < 0.05f || f[12] > 0.70f ||
+                                    f[13] > -0.10f || f[13] < -1.30f ||
+                                    fabsf(f[14]) > 1e-5f || fabsf(f[21]) > 1e-5f))
+                            pre = false;
                         if (pre && ChaseBaseTableDriverCandidateValid(cand, slot, sx, sy, sz))
                         {
                             SLog("chase: driver table scan regions=%d bytes=%lluMB raw=%d -> 0x%llX\n",
@@ -1429,9 +1453,17 @@ static DWORD WINAPI ChaseBaseTableScanThread(LPVOID)
     // can actually find their table.
     DWORD s_drvCooldownUntil = 0, s_chaseCooldownUntil = 0;
     LONG  s_drvCooldownGen = -1, s_chaseCooldownGen = -1;
+    // Once the chase-triplet scan has failed for this car, don't sweep 4 GB
+    // again until the car changes (s_tableGen) - even if a stale request flag
+    // is set again. The driver-signature scan can still locate the table when
+    // a driver camera composes.
+    LONG  s_chaseScanBlockedGen = -1;
+    LONG  s_drvScanBlockedGen = -1;
+    LONG  s_drvAttemptGen = -1;
+    int   s_drvAttempts = 0;
     while (!g_writerStop)
     {
-        Sleep(300);
+        Sleep(s_baseTable ? 500 : 300);
         if (s_baseTable)
         {
             InterlockedExchange(&s_drvScanReq, 0);
@@ -1452,8 +1484,26 @@ static DWORD WINAPI ChaseBaseTableScanThread(LPVOID)
                 InterlockedExchange(&s_drvScanReq, 0);
                 continue;
             }
+            if (s_drvScanBlockedGen == s_tableGen)
+            {
+                InterlockedExchange(&s_drvScanReq, 0);
+                continue;
+            }
+            if (s_drvAttemptGen != s_tableGen) { s_drvAttemptGen = s_tableGen; s_drvAttempts = 0; }
+            if (s_drvAttempts >= 4)
+            {
+                s_drvScanBlockedGen = s_tableGen;
+                InterlockedExchange(&s_drvScanReq, 0);
+                continue;
+            }
+            s_drvAttempts++;
         }
         else if (s_chaseCooldownGen == s_tableGen && (LONG)(nowReq - s_chaseCooldownUntil) < 0)
+        {
+            InterlockedExchange(&s_tableScanReq, 0);
+            continue;
+        }
+        if (!drvReq && s_chaseScanBlockedGen == s_tableGen)
         {
             InterlockedExchange(&s_tableScanReq, 0);
             continue;
@@ -1521,6 +1571,7 @@ static DWORD WINAPI ChaseBaseTableScanThread(LPVOID)
             SLog("chase: base table scan found nothing (variant %d)\n", kv);
             s_chaseCooldownGen = s_tableGen;
             s_chaseCooldownUntil = GetTickCount() + 10000;
+            s_chaseScanBlockedGen = s_tableGen;
         }
     }
     return 0;
@@ -2572,23 +2623,35 @@ static std::string LowerAsciiOverlay(std::string s)
 }
 static std::string CarBakePath(const std::string& car)
 {
-    std::string dir = ScannerDataDir(true);
-    if (dir.empty()) return std::string();
-    return dir + "\\fh6camtool_bake_" + LowerAsciiOverlay(car) + ".txt";
+    return ScannerCarDataPath(car.c_str(), "fh6camtool_bake.txt");
 }
 static std::vector<std::string> ListCarBakeFiles(const std::string& dir)
 {
     std::vector<std::string> out;
-    const std::string glob = dir + "\\fh6camtool_bake_*.txt";
+    const std::string carsDir = dir + "\\mediapc\\Cars";
     WIN32_FIND_DATAA fd{};
-    HANDLE h = FindFirstFileA(glob.c_str(), &fd);
-    if (h == INVALID_HANDLE_VALUE) return out;
-    do
+    HANDLE h = FindFirstFileA((carsDir + "\\*").c_str(), &fd);
+    if (h != INVALID_HANDLE_VALUE)
     {
-        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
-        out.push_back(dir + "\\" + fd.cFileName);
-    } while (FindNextFileA(h, &fd));
-    FindClose(h);
+        do
+        {
+            if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
+            if (strcmp(fd.cFileName, ".") == 0 || strcmp(fd.cFileName, "..") == 0) continue;
+            const std::string p = carsDir + "\\" + fd.cFileName + "\\fh6camtool_bake.txt";
+            if (GetFileAttributesA(p.c_str()) != INVALID_FILE_ATTRIBUTES) out.push_back(p);
+        } while (FindNextFileA(h, &fd));
+        FindClose(h);
+    }
+    h = FindFirstFileA((dir + "\\fh6camtool_bake_*.txt").c_str(), &fd);
+    if (h != INVALID_HANDLE_VALUE)
+    {
+        do
+        {
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+            out.push_back(dir + "\\" + fd.cFileName);
+        } while (FindNextFileA(h, &fd));
+        FindClose(h);
+    }
     std::sort(out.begin(), out.end());
     return out;
 }
@@ -2671,15 +2734,10 @@ static void SaveAllBakes()
 
     // Cars no longer tracked (RESET) lose their bake file.
     const std::vector<std::string> files = ListCarBakeFiles(dir);
-    const std::string prefix = "fh6camtool_bake_";
     for (size_t i = 0; i < files.size(); i++)
     {
-        const std::string name = files[i].substr(files[i].find_last_of("\\/") + 1);
-        if (name.compare(0, prefix.size(), prefix) != 0) continue;
-        std::string car = name.substr(prefix.size());
-        const size_t dot = car.rfind(".txt");
-        if (dot != std::string::npos) car = car.substr(0, dot);
-        if (byCar.find(LowerAsciiOverlay(car)) == byCar.end())
+        const std::string car = ScannerCarFromCarFilePath(files[i], "fh6camtool_bake_");
+        if (!car.empty() && byCar.find(car) == byCar.end())
             DeleteFileA(files[i].c_str());
     }
 
@@ -2731,7 +2789,9 @@ static std::string ChaseValuesPathFor(const char* car)
     if (dir.empty()) return std::string();
     if (!car || !car[0] || strcmp(car, "?") == 0 || strcmp(car, "(unknown)") == 0)
         return dir + "\\fh6camtool_chase.txt";   // no car known yet - generic
-    return dir + "\\fh6camtool_chase_" + car + ".txt";
+    std::string p = ScannerCarDataPath(car, "fh6camtool_chase.txt");
+    if (!p.empty()) return p;
+    return dir + "\\fh6camtool_chase_" + car + ".txt";   // fallback (sanitize failure)
 }
 static std::string ChaseValuesPath()
 {
@@ -2994,8 +3054,12 @@ static void DeleteAllCarViewData(const char* car)
     if (!car || !car[0] || strcmp(car, "?") == 0 || strcmp(car, "(unknown)") == 0)
         return;
 
-    // 1) per-car chase file (exact, plus legacy generic/tilt files for safety)
+    // 1) per-car chase file (new per-car folder + legacy root/generic files)
     std::string dir = ScannerDataDir(true);
+    {
+        std::string chase = ScannerCarDataPath(car, "fh6camtool_chase.txt");
+        if (!chase.empty()) DeleteFileA(chase.c_str());
+    }
     if (!dir.empty())
     {
         DeleteFileA((dir + "\\fh6camtool_chase_" + car + ".txt").c_str());
@@ -3025,16 +3089,26 @@ static void DeleteAllCarViewData(const char* car)
     //    braces guarantee (and it also covers a file left by an older build
     //    whose rows the maps no longer hold). Zero rows are never re-saved,
     //    so the periodic save cannot resurrect the file afterwards.
-    if (!dir.empty())
     {
-        const std::string lower = LowerAsciiOverlay(car);
-        const std::string files[3] = {
-            dir + "\\fh6camtool_car_" + lower + ".txt",
-            dir + "\\fh6camtool_bake_" + lower + ".txt",
-            dir + "\\fh6camtool_chase_" + lower + ".txt",
+        std::vector<std::string> files;
+        const char* names[3] = {
+            "fh6camtool_car.txt", "fh6camtool_bake.txt", "fh6camtool_chase.txt"
         };
-        int removed = 0;
         for (int i = 0; i < 3; i++)
+        {
+            std::string p = ScannerCarDataPath(car, names[i]);
+            if (!p.empty()) files.push_back(p);
+        }
+        if (!dir.empty())
+        {
+            const std::string lower = LowerAsciiOverlay(car);
+            files.push_back(dir + "\\fh6camtool_car_" + lower + ".txt");
+            files.push_back(dir + "\\fh6camtool_bake_" + lower + ".txt");
+            files.push_back(dir + "\\fh6camtool_chase_" + lower + ".txt");
+            files.push_back(dir + "\\fh6camtool_chase_" + car + ".txt");
+        }
+        int removed = 0;
+        for (size_t i = 0; i < files.size(); i++)
         {
             if (GetFileAttributesA(files[i].c_str()) == INVALID_FILE_ATTRIBUTES) continue;
             if (DeleteFileA(files[i].c_str())) removed++;
@@ -3265,6 +3339,20 @@ static void PositionPanel()
     // when something actually changed.
     struct PanelPlacement { HWND after; int x, y, w, h; UINT flags; bool valid; bool topmost; };
     static PanelPlacement s_placed = { nullptr, 0, 0, 0, 0, 0, false, false };
+
+    // Hidden by the user (INSERT/F2): make sure the window is hidden once and
+    // then skip all placement/foreground work until it is shown again.
+    if (!g_overlayOn)
+    {
+        if (!s_placed.valid || (s_placed.flags & SWP_HIDEWINDOW) == 0)
+        {
+            SetWindowPos(g_panel, HWND_NOTOPMOST, 0, 0, W, H,
+                         SWP_NOACTIVATE | SWP_HIDEWINDOW | SWP_NOMOVE);
+            s_placed = { HWND_NOTOPMOST, 0, 0, W, H,
+                         SWP_NOACTIVATE | SWP_HIDEWINDOW | SWP_NOMOVE, true, false };
+        }
+        return;
+    }
 
     // Game not visible / minimized -> hide.
     if (!g_gameHwnd || IsIconic(g_gameHwnd))
@@ -3933,6 +4021,7 @@ static DWORD WINAPI WatchdogThread(LPVOID)
                 g_overlayOn = !g_overlayOn;
                 SLog("toggle key %d -> overlay %s\n", kToggleKeys[k], g_overlayOn ? "shown" : "hidden");
                 PositionPanel();
+                if (g_panel && g_overlayOn) InvalidateRect(g_panel, nullptr, FALSE);
             }
             latch[k] = down[k];
         }
@@ -4305,7 +4394,7 @@ static DWORD WINAPI WatchdogThread(LPVOID)
                      g_mode == MODE_CHASE_HIGH ? "CHASE HIGH" :
                      g_mode == MODE_CHASE_LOW  ? "CHASE LOW" : "DRIVER",
                      (unsigned long)silence);
-                if (g_panel) InvalidateRect(g_panel, nullptr, FALSE);
+                if (g_panel && g_overlayOn) InvalidateRect(g_panel, nullptr, FALSE);
             }
         }
 
@@ -4338,7 +4427,7 @@ static DWORD WINAPI WatchdogThread(LPVOID)
                 // on the game's stock base in the same compose.
                 RefreshBakedFromXml();     // restores this camera's offsets + tilt
                 SaveAllCarOffsets();
-                if (g_panel) InvalidateRect(g_panel, nullptr, FALSE);
+                if (g_panel && g_overlayOn) InvalidateRect(g_panel, nullptr, FALSE);
                 if (wasKnown)
                 {
                     // Only claim a resume when restored values are actually
@@ -4375,12 +4464,12 @@ static DWORD WINAPI WatchdogThread(LPVOID)
         if (editableNow != g_wasEditable)
         {
             g_wasEditable = editableNow;
-            if (g_panel) InvalidateRect(g_panel, nullptr, FALSE);
+            if (g_panel && g_overlayOn) InvalidateRect(g_panel, nullptr, FALSE);
         }
 
         if (!IsWindow(g_gameHwnd)) g_gameHwnd = FindGameWindow();
         if (++tick % 30 == 0)  // ~0.5 s at ~16 ms/tick
-            if (g_panel) InvalidateRect(g_panel, nullptr, FALSE);
+            if (g_panel && g_overlayOn) InvalidateRect(g_panel, nullptr, FALSE);
         if (tick % 60 == 0)  // ~1 s
         {
             // keep the per-car memory in step with the sliders (they may
@@ -4769,17 +4858,6 @@ DWORD WINAPI OverlayThreadMain(LPVOID)
     {
         HANDLE th = CreateThread(nullptr, 0, ChaseBaseTableScanThread, nullptr, 0, nullptr);
         if (th) CloseHandle(th);
-    }
-    // Periodic view-independent car detection.
-    {
-        HANDLE th = CreateThread(nullptr, 0, [](LPVOID) -> DWORD {
-            for (;;)
-            {
-                Sleep(400);
-            }
-            return 0;
-        }, nullptr, 0, nullptr);
-        if (th) { SetThreadPriority(th, THREAD_PRIORITY_LOWEST); CloseHandle(th); }
     }
     MSG m{};
     while (GetMessageW(&m, nullptr, 0, 0) > 0) { TranslateMessage(&m); DispatchMessageW(&m); }
