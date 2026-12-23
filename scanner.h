@@ -39,8 +39,16 @@ uint32_t    ScannerModeGen();        // bumped whenever the active mode changes
 // live next to it. x/y/z/tilt are the user's half, bx/by/bz the game's half
 // (what the car's XML override already bakes in).
 bool    ScannerSettingsGet(const char* car, const char* mode, float* x, float* y, float* z, float* tilt);
+// Last saved (non-zero) slider state for LOAD / resume. Live x/y/z/tilt are
+// overwritten by ZERO/drags for the active camera, so the saved snapshot is
+// kept separately and is never clobbered by a temporary zero.
+bool    ScannerSettingsSavedGet(const char* car, const char* mode, float* x, float* y, float* z, float* tilt);
 void    ScannerSettingsSet(const char* car, const char* mode, float x, float y, float z, float tilt);
 void    ScannerSetCarFromToken(const char* token);   // set current car (player car at loading boundary)
+// Consistent snapshot of (car, carGen, mode, modeGen) for the watchdog so a
+// car/mode change can never mix one identity's gens with another's strings.
+bool    ScannerSnapshotCarMode(char* car, size_t carCap, char* mode, size_t modeCap,
+                               uint32_t* carGen, uint32_t* modeGen);
 void    ScannerNoteBoundCarId(const char* token);    // fast path: same id as already bound -> no-op
 void    ScannerSetCameraObjectEx(void* obj, const char* mode); // compose hook entry with cached mode
 void    ScannerSetCarFromAnchor(uint32_t bits, float anchorY, float anchorZ);  // set car from driver-cam seat anchor (view-independent)

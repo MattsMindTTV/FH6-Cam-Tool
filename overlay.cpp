@@ -134,6 +134,10 @@ static volatile bool    s_rebaseLive[2] = { false, false };
 // once per car by scanning writable private memory for the captured stock
 // triplet; see ChaseScanForBaseTable.
 static uintptr_t        s_baseTable = 0;
+// Which car the patched chase entries in s_baseTable belong to. The game
+// reuses the same allocation across car swaps and updates only the driver
+// slots, so chase slots can still hold the PREVIOUS car's patched rest values.
+static char             s_baseTableOwnerCar[64] = {0};
 static float            s_tableStockY[2] = {0,0}, s_tableStockZ[2] = {0,0}, s_tableStockT[2] = {0,0};
 static float            s_tableLastY[2] = {0,0}, s_tableLastZ[2] = {0,0}, s_tableLastT[2] = {0,0};
 static bool             s_tableStockKnown[2] = {false,false};
@@ -418,6 +422,78 @@ static bool ChaseObjectValid(uintptr_t base, const char* want)
     return memcmp(nm, want, wantLen) == 0 && nm[wantLen] == 0;
 }
 
+// Quick nearby refresh: the game keeps a template/idle pair of FollowLow/
+// FollowHigh objects (both +0x48 in-use = 0) and allocates the ACTIVE chase
+// config object elsewhere in the same heap region once a car is loaded. If the
+// cached pair never gets a non-zero +0x48 pointer while the player is in a
+// chase view, scan a few MB around the cached objects for a valid object of
+// the same class with a non-zero in-use pointer and adopt it.
+static bool ChaseScanNearForActive(int k, const char* want)
+{
+    uintptr_t center = s_cfgObj[k] ? s_cfgObj[k] : (s_cfgObj[1 - k] ? s_cfgObj[1 - k] : 0);
+    if (!center) return false;
+    const uintptr_t win = 4u << 20;
+    uintptr_t p = center > win ? center - win : 0x10000;
+    const uintptr_t hi = center + win;
+    const size_t wl = strlen(want);
+    while (p < hi)
+    {
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (!VirtualQuery((void*)p, &mbi, sizeof(mbi))) break;
+        const uintptr_t base = (uintptr_t)mbi.BaseAddress;
+        const size_t rsz = (size_t)mbi.RegionSize;
+        const uintptr_t end = base + rsz;
+        const uintptr_t scanEnd = end < hi ? end : hi;
+        if (scanEnd > p && mbi.State == MEM_COMMIT &&
+            mbi.Type == MEM_PRIVATE && mbi.Protect == PAGE_READWRITE &&
+            scanEnd - p <= (12u << 20))
+        {
+            const size_t len = (size_t)(scanEnd - p);
+            std::vector<char> buf(len);
+            SIZE_T got = 0;
+            if (ReadProcessMemory(GetCurrentProcess(), (void*)p, buf.data(), len, &got) &&
+                got >= 0x540)
+            {
+                for (size_t i = 0; i + wl + 1 <= got; i += 8)
+                {
+                    if (memcmp(buf.data() + i, want, wl) != 0 || buf[i + wl] != 0) continue;
+                    const uintptr_t hit = p + i;
+                    if (hit < 0x538) continue;
+                    const uintptr_t cand = hit - 0x538;
+                    if (cand == s_cfgObj[k]) continue;
+                    if (!ChaseObjectValid(cand, want)) continue;
+                    uintptr_t inUse = 0;
+                    if (!ChaseRead((void*)(cand + 0x48), &inUse, sizeof(inUse)) || !inUse)
+                        continue;
+                    SLog("chase: active object[%d] %p (inUse) replaces %p\n",
+                         k, (void*)cand, (void*)s_cfgObj[k]);
+                    s_cfgObj[k] = cand;
+                    g_chaseCleared[k] = 0;
+                    g_chaseCfgObj[k] = cand;
+                    ChaseRead((void*)cand, &g_chaseVtable[k], sizeof(g_chaseVtable[k]));
+                    uintptr_t cfg = 0;
+                    float rad = 0, hgt = 0, tgt = 0;
+                    if (ChaseRead((void*)(cand + 0x530), &cfg, sizeof(cfg)) && cfg &&
+                        ChaseRead((void*)(cfg + 0x04), &rad, sizeof(rad)) &&
+                        ChaseRead((void*)(cfg + 0x00), &hgt, sizeof(hgt)) &&
+                        ChaseRead((void*)(cfg + 0x08), &tgt, sizeof(tgt)))
+                    {
+                        s_stockY[k] = hgt / 10.0f;
+                        s_stockZ[k] = rad;
+                        s_stockT[k] = tgt / 10.0f;
+                        s_chaseReady[k] = true;
+                        SLog("chase fields[%d]: Y=%.5f Z=%.5f T=%.5f\n",
+                             k, s_stockY[k], s_stockZ[k], s_stockT[k]);
+                    }
+                    return true;
+                }
+            }
+        }
+        p = end > p ? end : p + 0x1000;
+    }
+    return false;
+}
+
 static void ChaseScanOnce()
 {
     const char* names[2] = { "FollowLow", "FollowHigh" };
@@ -448,11 +524,26 @@ static void ChaseScanOnce()
         }
     }
 
-    // Both objects are present and valid: nothing to search for. The full
-    // address-space scan below reads gigabytes and used to run every 2 s
-    // forever, which made the panel sluggish and the sliders unresponsive.
+    // Both objects are present and valid: normally nothing to search for. But
+    // if NEITHER cached object has a non-zero +0x48 in-use pointer, they can be
+    // the game's idle/template pair (e.g. the game booted straight into a
+    // chase view and allocated the real active object elsewhere). Do a cheap
+    // nearby scan for an active object before returning; do NOT run the full
+    // 4 GB address-space scan here.
     if (s_cfgObj[0] && s_cfgObj[1])
     {
+        bool anyInUse = false;
+        for (int k = 0; k < 2; k++)
+        {
+            uintptr_t inUse = 0;
+            if (ChaseRead((void*)(s_cfgObj[k] + 0x48), &inUse, sizeof(inUse)) && inUse)
+                anyInUse = true;
+        }
+        if (!anyInUse)
+        {
+            for (int k = 0; k < 2; k++)
+                if (ChaseScanNearForActive(k, names[k])) anyInUse = true;
+        }
         for (int k = 0; k < 2; k++)
         {
             g_chaseCfgObj[k] = s_cfgObj[k];
@@ -561,11 +652,16 @@ DWORD WINAPI ChaseObjDiscoverThread(LPVOID)
     // becomes garbage and the in-use pointer clears). ChaseScanOnce already
     // validates the tag before accepting an address, so periodic re-runs keep
     // s_cfgObj fresh and reject stale ones.
+    // 60 ms is only a burst limiter: the watchdog requests scans every 2 s in
+    // steady state and every 120 ms during a camera-transition window, so this
+    // never drives scanning on its own. (It used to be 400 ms, which added
+    // another fixed delay on top of the 2 s poll before a newly reallocated
+    // active chase object was adopted.)
     for (;;)
     {
         WaitForSingleObject(g_chaseScanEvent, INFINITE);
         ChaseScanOnce();
-        Sleep(400);   // debounce a burst of chase-entry signals
+        Sleep(60);
     }
     return 0;
 }
@@ -752,6 +848,7 @@ static void ChaseSyncBaseTable()
         SLog("chase: base table unmapped, clearing\n");
         s_baseTable = 0;
         s_tableSyncAt = 0;
+        s_baseTableOwnerCar[0] = 0;
         s_tableHadValue[0] = s_tableHadValue[1] = false;
         ScannerClearDriverBaseTable();
         return;
@@ -761,7 +858,7 @@ static void ChaseSyncBaseTable()
         if (!s_tableStockKnown[s]) continue;
         const uintptr_t ea = p + (s == 0 ? 0x00 : 0x10);
         float e[3] = {0,0,0};
-        if (!ChaseRead((void*)ea, e, sizeof(e))) { s_baseTable = 0; s_tableSyncAt = 0; s_tableHadValue[0] = s_tableHadValue[1] = false; ScannerClearDriverBaseTable(); return; }
+        if (!ChaseRead((void*)ea, e, sizeof(e))) { s_baseTable = 0; s_tableSyncAt = 0; s_baseTableOwnerCar[0] = 0; s_tableHadValue[0] = s_tableHadValue[1] = false; ScannerClearDriverBaseTable(); return; }
         // An untouched all-zero slot is the game's "computed rest" state for
         // cars whose chase entries ship empty; accept it only before this car
         // has populated the slot (later zeroing = car swap clearing the table).
@@ -776,6 +873,7 @@ static void ChaseSyncBaseTable()
             SLog("chase: base table content changed (variant %d), clearing\n", s);
             s_baseTable = 0;
             s_tableSyncAt = 0;
+            s_baseTableOwnerCar[0] = 0;
             s_tableHadValue[0] = s_tableHadValue[1] = false;
             ScannerClearDriverBaseTable();
             return;
@@ -1214,7 +1312,6 @@ static bool ChaseBaseTableCandidateValid(uintptr_t p, int knownVariant,
     if (fabsf(f[11]) > 0.10f || f[12] < 0.05f || f[12] > 0.70f ||
         f[13] > -0.10f || f[13] < -1.30f)
         return false;
-    if (fabsf(f[14]) > 1e-5f) return false;
     for (int k = 12; k < 16; k++)
         if (!std::isfinite(f[k]) || fabsf(f[k]) > 20.0f) return false;
     return true;
@@ -1354,7 +1451,6 @@ static bool ChaseBaseTableDriverCandidateValid(uintptr_t p, int slot,
     if (fabsf(f[11]) > 0.10f || f[12] < 0.05f || f[12] > 0.70f ||
         f[13] > -0.10f || f[13] < -1.30f)
         return false;
-    if (fabsf(f[14]) > 1e-5f || fabsf(f[21]) > 1e-5f) return false;
     return true;
 }
 
@@ -1420,8 +1516,7 @@ static uintptr_t ChaseScanForDriverBaseTable(int slot, float sx, float sy, float
                             if (mag < 0.005f) pre = false;
                         }
                         if (pre && (fabsf(f[11]) > 0.10f || f[12] < 0.05f || f[12] > 0.70f ||
-                                    f[13] > -0.10f || f[13] < -1.30f ||
-                                    fabsf(f[14]) > 1e-5f || fabsf(f[21]) > 1e-5f))
+                                    f[13] > -0.10f || f[13] < -1.30f))
                             pre = false;
                         if (pre && ChaseBaseTableDriverCandidateValid(cand, slot, sx, sy, sz))
                         {
@@ -1559,9 +1654,24 @@ static DWORD WINAPI ChaseBaseTableScanThread(LPVOID)
             s_baseTable = found;
             s_tableSyncAt = 0;
             SLog("chase: per-car base table found at %p\n", (void*)found);
-            ChaseSyncBaseTable();
             {
                 const char* car = ScannerCarId();
+                if (car && car[0] && strcmp(car, "?") != 0 && strcmp(car, "(unknown)") != 0)
+                {
+                    if (s_baseTableOwnerCar[0] && _stricmp(s_baseTableOwnerCar, car) != 0)
+                    {
+                        volatile float* e = (volatile float*)found;
+                        for (int i = 0; i < 8; i++) e[i] = 0.0f;
+                        s_tableStockKnown[0] = s_tableStockKnown[1] = false;
+                        s_tableHadValue[0] = s_tableHadValue[1] = false;
+                        s_tableLastY[0] = s_tableLastZ[0] = s_tableLastT[0] = 1e30f;
+                        s_tableLastY[1] = s_tableLastZ[1] = s_tableLastT[1] = 1e30f;
+                        SLog("chase: cleared stale chase table slots (owner %s -> %s)\n",
+                             s_baseTableOwnerCar, car);
+                    }
+                    strcpy_s(s_baseTableOwnerCar, sizeof(s_baseTableOwnerCar), car);
+                }
+                ChaseSyncBaseTable();
                 const int n = ScannerInstallDriverBaseTable(found, car);
                 SLog("driver table: installed %d driver entries for %s\n", n, car ? car : "(null)");
             }
@@ -1734,6 +1844,47 @@ static void ChaseRestoreBaseline(int s)
          s, (double)s_baseY[s], (double)s_baseZ[s], (double)s_baseT[s]);
 }
 
+// Load the saved chase values into the live chase camera right now (LOAD in
+// chase mode). ChaseApplyCore recomputes both variants' deltas from the loaded
+// values; the active edited variant is written immediately, and if the loaded
+// file is stock the active camera is restored to its captured baseline so it
+// returns to rest now instead of waiting for the periodic writer.
+static void ApplyLoadedChaseNow()
+{
+    if (!ChaseMode()) return;
+    bool wasEdited = false;
+    for (int s = 0; s < 2; s++)
+        if (fabsf(s_deltaY[s]) >= 1e-6f || fabsf(s_deltaZ[s]) >= 1e-6f ||
+            fabsf(s_deltaT[s]) >= 1e-6f)
+            wasEdited = true;
+    for (int s = 0; s < 2; s++)
+        if (s_cfgObj[s]) ChaseApplyCore(s, s_cfgObj[s], true);
+
+    const int active = ChaseActiveVariantHot();
+    const int s = active >= 0 ? active : ChaseSel();
+    if (s >= 0 && s < 2 && s_cfgObj[s] && s_baselineValid[s])
+    {
+        const bool edited = fabsf(s_deltaY[s]) >= 1e-6f ||
+                            fabsf(s_deltaZ[s]) >= 1e-6f ||
+                            fabsf(s_deltaT[s]) >= 1e-6f;
+        if (edited)
+            ChaseComposeWriteVariant(s, s_cfgObj[s]);
+        else if (wasEdited)
+            ChaseRestoreBaseline(s);
+    }
+    // Only the in-use variant's live fields are written. Pre-writing the
+    // inactive variant would pre-seed its fields to rest and destroy the
+    // game's spring init at activation (same reason ChaseWriterThread writes
+    // only the active variant). Its deltas were recomputed above, so the
+    // periodic writer applies them if it becomes active.
+    SLog("chase load: applied live variant=%d low=(%.3f,%.3f,%.3f,%.3f) high=(%.3f,%.3f,%.3f,%.3f)\n",
+         s,
+         (double)g_chaseVals[0].rad, (double)g_chaseVals[0].hgt, (double)g_chaseVals[0].tgt,
+         (double)g_chaseTilt[0],
+         (double)g_chaseVals[1].rad, (double)g_chaseVals[1].hgt, (double)g_chaseVals[1].tgt,
+         (double)g_chaseTilt[1]);
+}
+
 // Deterministic baseline straight from the game's own config block
 // (cfg+0x530): the camera rest values are the block values with height and
 // target divided by 10, radius as-is. Verified live on two PCs:
@@ -1797,32 +1948,12 @@ static void ChaseCaptureBaseline(int s)
     if (fabsf(y) > 100.0f || fabsf(z) > 100.0f || fabsf(t) > 100.0f) return;
     if (y == 0.0f && z == 0.0f && t == 0.0f) return;
 
-    // Rest-shape check. Live data shows the rest fields are the camera config
-    // offsets with height/target divided by 10:
-    //   Low  Y/T = 0.06988 = 0.6988/10,  Z = -0.35
-    //   High Y   = -0.16751, T = -0.18040, Z = -0.30
-    // A capture far from that is a mid-spring or wrong-scale transient
-    // (e.g. the raw Y=-1.6751), never the rest. Generous tolerance because the
-    // rest is slightly car-dependent.
-    if (g_chaseStockFromIni)
-    {
-        const float expY = kChaseStock[s].hgt / 10.0f;
-        const float expT = kChaseStock[s].tgt / 10.0f;
-        const float expZ = kChaseStock[s].rad;
-        if (fabsf(y - expY) > 0.3f || fabsf(t - expT) > 0.3f || fabsf(z - expZ) > 0.2f)
-        {
-            // Throttled: this runs every watchdog tick while the variant is
-            // active and the fields are mid-transition - log at most 1/s.
-            static DWORD s_rejAt[2] = {0, 0};
-            if (GetTickCount() - s_rejAt[s] > 1000)
-            {
-                s_rejAt[s] = GetTickCount();
-                SLog("chase baseline[%d] rejected (not rest-shaped): Y=%.5f Z=%.5f T=%.5f (expect ~%.5f / %.5f / %.5f)\n",
-                     s, (double)y, (double)z, (double)t, (double)expY, (double)expZ, (double)expT);
-            }
-            return;
-        }
-    }
+    // No config-derived "rest-shape" rejection here: per-car live rest is NOT
+    // the CameraSettings.ini values (e.g. Silvia High live rest is Y=0.17129 /
+    // T=0.04239 vs config-derived -0.16751 / -0.18040). The old check rejected
+    // those valid baselines forever, so a variant whose config block was not
+    // readable at car load never got a baseline and its saved chase edits
+    // never applied. The stability gate below is the real transient guard.
 
     // Stability gate. The chase camera is SPRING-simulated: the fields move
     // smoothly, so two reads 16 ms apart can agree while the camera is still
@@ -1914,7 +2045,7 @@ static std::FILE* g_log = nullptr;   // kept: the FILE* is handed to SLog/Scanne
 
 // Per-car offset memory (defined further down, next to RefreshBakedFromXml).
 static void RememberCar(const char* car);
-static bool RestoreCarOffsets(const char* car);
+static bool RestoreCarOffsets(const char* car, const char* mode);
 static void ForgetCar(const char* car);
 static void SaveAllCarOffsets();
 
@@ -1994,11 +2125,18 @@ static void PushOffsetsToCam()
     // between camera modes).
     if (ScannerCarGen() != g_seenCarGen || ScannerModeGen() != g_seenModeGen)
         return;
-    // They are stored per (car, camera mode); the scanner applies the entry
-    // of the camera class it is composing right now.
+    // Write to the (car, camera mode) that OWNS the current slider values
+    // (s_lastCar/s_lastMode, updated together with g_off* when the watchdog
+    // processes a car/mode change), NOT to a freshly read scanner identity.
+    // Reading the scanner car here raced with ScannerSetCarFromToken: a tick
+    // could pass the generation check with the OLD generation, then read the
+    // NEW car id and persist the outgoing car's slider values under the
+    // incoming car's key. When the change handler restored the new car it
+    // found that poisoned entry and the new car inherited the old car's cam.
     char car[64] = {0};
-    ScannerCarIdTo(car, sizeof(car));
-    const char* mode = ScannerActiveMode();
+    char mode[32] = {0};
+    strncpy_s(car, sizeof(car), s_lastCar, _TRUNCATE);
+    strncpy_s(mode, sizeof(mode), s_lastMode, _TRUNCATE);
     if (!car[0] || !mode[0]) return;
     // an unidentified car has no settings of its own - the placeholders are
     // not names and must not end up in the settings file
@@ -2007,19 +2145,19 @@ static void PushOffsetsToCam()
     {
         // Called every watchdog tick (~60 Hz). ScannerSettingsSet builds a
         // string key and locks the settings map; skip it when nothing changed.
-        static char  s_lastCar[64] = {0};
-        static char  s_lastMode[32] = {0};
-        static float s_lastX = 0, s_lastY = 0, s_lastZ = 0, s_lastT = 0;
-        static bool  s_valid = false;
+        static char  s_pushedCar[64] = {0};
+        static char  s_pushedMode[32] = {0};
+        static float s_pushedX = 0, s_pushedY = 0, s_pushedZ = 0, s_pushedT = 0;
+        static bool  s_pushedValid = false;
         const float t = TiltDegrees();
-        if (s_valid && strcmp(s_lastCar, car) == 0 && strcmp(s_lastMode, mode) == 0 &&
-            s_lastX == g_offX && s_lastY == g_offY && s_lastZ == g_offZ && s_lastT == t)
+        if (s_pushedValid && strcmp(s_pushedCar, car) == 0 && strcmp(s_pushedMode, mode) == 0 &&
+            s_pushedX == g_offX && s_pushedY == g_offY && s_pushedZ == g_offZ && s_pushedT == t)
             return;
         ScannerSettingsSet(car, mode, g_offX, g_offY, g_offZ, t);
-        strcpy_s(s_lastCar, sizeof(s_lastCar), car);
-        strcpy_s(s_lastMode, sizeof(s_lastMode), mode);
-        s_lastX = g_offX; s_lastY = g_offY; s_lastZ = g_offZ; s_lastT = t;
-        s_valid = true;
+        strcpy_s(s_pushedCar, sizeof(s_pushedCar), car);
+        strcpy_s(s_pushedMode, sizeof(s_pushedMode), mode);
+        s_pushedX = g_offX; s_pushedY = g_offY; s_pushedZ = g_offZ; s_pushedT = t;
+        s_pushedValid = true;
     }
 }
 
@@ -2374,32 +2512,35 @@ static bool ApplyToCarXml(char* reason, size_t reasonCap)
 // XYZ sliders (delta of a stock file) while tilt - read from bake memory -
 // survived. Restoring all four axes from the same record fixes that.
 // ---------------------------------------------------------------------------
-static void LoadSavedOffsets()
+static bool LoadSavedOffsets()
 {
     const char* car = ScannerCarId();
     if (!car || !car[0] || strcmp(car, "?") == 0 || strcmp(car, "(unknown)") == 0)
     {
         SLog("load: no detected car - nothing loaded\n");
         ShowStatus("no detected car");
-        return;
+        return false;
     }
     const char* mode = ScannerActiveMode();
     if (!mode || !mode[0])
     {
         SLog("load: no active camera for %s\n", car);
         ShowStatus("no active camera");
-        return;
+        return false;
     }
 
     bool have = false;
     const char* src = nullptr;
 
-    // 1) last APPLY bake (positions + tilt, same record for all four axes)
+    // 1) last APPLY bake (positions + tilt, same record for all four axes).
+    // An all-zero baked half is NOT a bake: older saves wrote four zeros even
+    // when nothing was ever APPLY-baked, and treating that as valid made LOAD
+    // restore (0,0,0) instead of the remembered offsets.
     {
         float bx = 0.0f, by = 0.0f, bz = 0.0f, bt = 0.0f;
         bool btValid = false;
         if (ScannerSettingsBakedGet(car, mode, &bx, &by, &bz, &bt, &btValid) &&
-            (btValid || bx != 0.0f || by != 0.0f || bz != 0.0f || bt != 0.0f))
+            (bx != 0.0f || by != 0.0f || bz != 0.0f || bt != 0.0f))
         {
             g_offX = bx; g_offY = by; g_offZ = bz;
             g_offT = bt / 15.0f;   // bake tilt is in degrees; slider unit is 1/15 of a degree
@@ -2408,15 +2549,16 @@ static void LoadSavedOffsets()
         }
     }
 
-    // 2) remembered slider values (resume state, even without an APPLY)
+    // 2) last saved slider state (kept separately from the live sliders, so
+    // pressing ZERO or dragging to zero does not destroy it)
     if (!have)
     {
         float x = 0.0f, y = 0.0f, z = 0.0f, t = 0.0f;
-        if (ScannerSettingsGet(car, mode, &x, &y, &z, &t))
+        if (ScannerSettingsSavedGet(car, mode, &x, &y, &z, &t))
         {
             g_offX = x; g_offY = y; g_offZ = z; g_offT = t / 15.0f;
             have = true;
-            src = "remembered sliders";
+            src = "saved sliders";
         }
     }
 
@@ -2448,13 +2590,14 @@ static void LoadSavedOffsets()
     {
         SLog("load: nothing saved for %s [%s] - no bake, no remembered values, no override\n", car, mode);
         ShowError("nothing saved to load");
-        return;
+        return false;
     }
 
     PushOffsetsToCam();
     SLog("load: offsets (%.3f, %.3f, %.3f) tilt %.1f degrees restored from %s for %s [%s]\n",
          (double)g_offX, (double)g_offY, (double)g_offZ, (double)TiltDegrees(), src, car, mode);
     ShowStatus("saved offsets loaded");
+    return true;
 }
 
 // Reset: return the CURRENT car to stock. Sliders are always zeroed; if this
@@ -2785,13 +2928,12 @@ static char s_chaseCarId[64] = {0};
 
 static std::string ChaseValuesPathFor(const char* car)
 {
-    std::string dir = ScannerDataDir(true);
-    if (dir.empty()) return std::string();
+    // Car-specific data never goes in the game root. Without a resolved car
+    // there is nothing safe to read or write; callers treat an empty path as
+    // "not saved yet" / "cannot save".
     if (!car || !car[0] || strcmp(car, "?") == 0 || strcmp(car, "(unknown)") == 0)
-        return dir + "\\fh6camtool_chase.txt";   // no car known yet - generic
-    std::string p = ScannerCarDataPath(car, "fh6camtool_chase.txt");
-    if (!p.empty()) return p;
-    return dir + "\\fh6camtool_chase_" + car + ".txt";   // fallback (sanitize failure)
+        return std::string();
+    return ScannerCarDataPath(car, "fh6camtool_chase.txt");
 }
 static std::string ChaseValuesPath()
 {
@@ -2932,6 +3074,23 @@ static bool ChaseResolveVariantRest(int s, float out[3], bool* fromLive)
 static void ChasePrimeChaseTableFromSaved(const char* car)
 {
     if (!s_baseTable || !car || !car[0]) return;
+    // The game reuses the table allocation across car swaps and rewrites only
+    // the driver slots. If this table was last patched for a different car,
+    // zero its chase slots so stale values from that car cannot be mistaken
+    // for this car's rest (which made chase cameras inherit the old car's
+    // rest, and made the game load that stale value at activation).
+    if (s_baseTableOwnerCar[0] && _stricmp(s_baseTableOwnerCar, car) != 0)
+    {
+        volatile float* e = (volatile float*)s_baseTable;
+        for (int i = 0; i < 8; i++) e[i] = 0.0f;   // Low + pad, High + pad
+        s_tableStockKnown[0] = s_tableStockKnown[1] = false;
+        s_tableHadValue[0] = s_tableHadValue[1] = false;
+        s_tableLastY[0] = s_tableLastZ[0] = s_tableLastT[0] = 1e30f;
+        s_tableLastY[1] = s_tableLastZ[1] = s_tableLastT[1] = 1e30f;
+        SLog("chase: cleared stale chase table slots (owner %s -> %s)\n",
+             s_baseTableOwnerCar, car);
+    }
+    strcpy_s(s_baseTableOwnerCar, sizeof(s_baseTableOwnerCar), car);
     if (s_lastCarFromCam[0] && _stricmp(s_lastCarFromCam, car) == 0)
     {
         // Chase for this car already committed; just keep the table in sync.
@@ -3147,13 +3306,18 @@ static void RememberCar(const char* car)
 }
 
 // Restore the slider values remembered for `car`. False if there is no entry.
-static bool RestoreCarOffsets(const char* car)
+static bool RestoreCarOffsets(const char* car, const char* mode)
 {
-    if (!car || !car[0]) return false;
-    const char* mode = ScannerActiveMode();
-    if (!mode || !mode[0]) return false;
+    if (!car || !car[0] || !mode || !mode[0]) return false;
     float x = 0.0f, y = 0.0f, z = 0.0f, tilt = 0.0f;
-    if (!ScannerSettingsGet(car, mode, &x, &y, &z, &tilt))
+    // Resume from the last SAVED (non-zero) slider state when one exists: the
+    // live entry may have been temporarily zeroed (ZERO, or a slider dragged
+    // to 0) and must not turn a saved edit into an inherited zero. Fall back
+    // to the live entry for rows without a saved snapshot (legacy files).
+    bool got = ScannerSettingsSavedGet(car, mode, &x, &y, &z, &tilt);
+    if (!got)
+        got = ScannerSettingsGet(car, mode, &x, &y, &z, &tilt);
+    if (!got || (x == 0.0f && y == 0.0f && z == 0.0f && tilt == 0.0f))
     {
         SLog("overlay: RestoreCarOffsets(%s, %s) - NO ENTRY\n", car, mode);
         return false;
@@ -3178,10 +3342,8 @@ static void ForgetCar(const char* car)
 
 
 
-static void RefreshBakedFromXml()
+static void RefreshBakedFromXml(const char* car, const char* mode)
 {
-    const char* car = ScannerCarId();
-    const char* mode = ScannerActiveMode();
     if (!car || !car[0] || strcmp(car, "?") == 0 || strcmp(car, "(unknown)") == 0 ||
         !mode || !mode[0])
     {
@@ -3239,7 +3401,7 @@ static void RefreshBakedFromXml()
     // in the other - copying it into the slider made an untouched Cockpit read
     // Dash's value (e.g. -0.071). The XML is the game's own data; our user
     // offsets live only in the per-car fh6camtool_car_<car>.txt files, keyed by car + mode.
-    if (!RestoreCarOffsets(car))
+    if (!RestoreCarOffsets(car, mode))
     {
         g_offX = 0.0f; g_offY = 0.0f; g_offZ = 0.0f; g_offT = 0.0f;
         SLog("overlay: car %s [%s] - no saved entry - sliders at 0\n", car, mode);
@@ -3843,6 +4005,7 @@ static void ChaseCommitCarChange(const char* carId, int cv)
         InterlockedIncrement(&s_tableGen);
         s_baseTable = 0;
         s_tableSyncAt = 0;
+        s_baseTableOwnerCar[0] = 0;
         ScannerClearDriverBaseTable();
         s_tableStockKnown[0] = s_tableStockKnown[1] = false;
         s_tableHadValue[0] = s_tableHadValue[1] = false;
@@ -4043,19 +4206,6 @@ static DWORD WINAPI WatchdogThread(LPVOID)
             DWORD now = GetTickCount();
             if (lastCompose && now >= lastCompose) silence = now - lastCompose;
 
-            // Periodically re-scan the chase config objects. They are
-            // reallocated on car swap / camera rebind, so a cached address goes
-            // stale (badge ERROR, footer frozen). ChaseScanOnce re-validates the
-            // tag at +0x530 before accepting an address, and now also rejects a
-            // previously-accepted object whose tag has gone bad.
-            {
-                static DWORD s_lastDiscoverReq = 0;
-                if (now - s_lastDiscoverReq > 2000 && g_chaseScanEvent)
-                {
-                    s_lastDiscoverReq = now;
-                    SetEvent(g_chaseScanEvent);
-                }
-            }
             // The active chase camera's config object carries a non-zero
             // pointer at +0x48 (the inactive one is zero, both zero in a
             // driver view). That is the authoritative LOW/HIGH signal.
@@ -4065,6 +4215,43 @@ static DWORD WINAPI WatchdogThread(LPVOID)
             // the badge (and the offset restore below) would lag ~0.6 s.
             static int s_lastChaseVariant = 0;
             int cv = ChaseVariantFromObjects();
+
+            // Refresh the cached chase config objects. They are reallocated on
+            // camera rebinds (e.g. a Low->High switch gives the active variant
+            // a fresh object); until the scan swaps the cached pointer, the
+            // watchdog sees no active variant and the writer cannot apply the
+            // car's chase edit. Poll fast for a short window around transition
+            // edges instead of waiting for the fixed 2 s cadence, which left an
+            // edited chase view unapplied for over 2 s on an ordinary switch.
+            // The burst is bounded so menus/pauses (which also stop the driver
+            // camera) do not keep the scanner busy.
+            {
+                static DWORD s_lastDiscoverReq = 0;
+                static int   s_scanPrevCv = 0;
+                static DWORD s_fastScanUntil = 0;
+                static DWORD s_prevSilence = 0;
+                if (cv != s_scanPrevCv)
+                {
+                    // Leaving an active chase variant: the incoming variant's
+                    // object is usually a fresh allocation.
+                    if (s_scanPrevCv != 0) s_fastScanUntil = now + 1500;
+                    s_scanPrevCv = cv;
+                }
+                // Driver compose stopping (while no driver view appears) is the
+                // first sign of entering a chase view. Arm on the edge only.
+                if (silence > 120 && s_prevSilence <= 120 && cv == 0)
+                    s_fastScanUntil = now + 1500;
+                s_prevSilence = silence;
+                const bool fast = cv == 0 && (LONG)(s_fastScanUntil - now) > 0 &&
+                                  (s_cfgObj[0] || s_cfgObj[1]);
+                const DWORD interval = fast ? 120 : 2000;
+                if (g_chaseScanEvent && now - s_lastDiscoverReq >= interval)
+                {
+                    s_lastDiscoverReq = now;
+                    SetEvent(g_chaseScanEvent);
+                }
+            }
+
             // Tell the filehook whether a chase camera is on screen, so it can
             // gate player-car detection (shader burst) to actual freeroom loads.
             FileHookSetChaseActive(cv != 0);
@@ -4408,43 +4595,61 @@ static DWORD WINAPI WatchdogThread(LPVOID)
         }
         else if (gen != g_seenCarGen || mgen != g_seenModeGen)
         {
-            g_seenCarGen = gen;
-            g_seenModeGen = mgen;
-            const char* curCar = ScannerCarId();
-            const char* curMode = ScannerActiveMode();
-            // the sliders still hold the outgoing camera's values - store them
-            // under their own key before the restore replaces them
-            if (s_lastCar[0] && s_lastMode[0])
-                RememberCamera(s_lastCar, s_lastMode);
-            if (curCar[0] && strcmp(curCar, "?") != 0 && strcmp(curCar, "(unknown)") != 0 &&
-                curMode && curMode[0])
+            // Capture car+mode+generations as ONE consistent snapshot. Reading
+            // car/mode again later in this branch raced with the compose thread
+            // switching camera/car: the branch could pair the old cached
+            // sliders with the new identity and persist them under the new
+            // key (new car/mode then "inherited" the previous one's settings).
+            char curCar[64] = {0};
+            char curMode[32] = {0};
+            uint32_t snapCarGen = gen, snapModeGen = mgen;
+            if (!ScannerSnapshotCarMode(curCar, sizeof(curCar), curMode, sizeof(curMode),
+                                        &snapCarGen, &snapModeGen))
             {
-                bool wasKnown = (s_lastCar[0] != 0);
-                strncpy_s(s_lastCar, sizeof(s_lastCar), curCar, _TRUNCATE);
-                strncpy_s(s_lastMode, sizeof(s_lastMode), curMode, _TRUNCATE);
-                // No XML rebase at bind (see note at RebaseCarXmlForActiveCamera
-                // removal): the live compose hook applies the resumed offset
-                // on the game's stock base in the same compose.
-                RefreshBakedFromXml();     // restores this camera's offsets + tilt
-                SaveAllCarOffsets();
-                if (g_panel && g_overlayOn) InvalidateRect(g_panel, nullptr, FALSE);
-                if (wasKnown)
+                curCar[0] = 0; curMode[0] = 0;
+            }
+            if (snapCarGen == g_seenCarGen && snapModeGen == g_seenModeGen)
+            {
+                // Nothing to process.
+            }
+            else
+            {
+                g_seenCarGen = snapCarGen;
+                g_seenModeGen = snapModeGen;
+                // the sliders still hold the outgoing camera's values - store them
+                // under their own key before the restore replaces them
+                if (s_lastCar[0] && s_lastMode[0])
+                    RememberCamera(s_lastCar, s_lastMode);
+                if (curCar[0] && strcmp(curCar, "?") != 0 && strcmp(curCar, "(unknown)") != 0 &&
+                    curMode[0])
                 {
-                    // Only claim a resume when restored values are actually
-                    // non-zero. A stock camera (all-zero entry or no entry)
-                    // must never be reported - or displayed - as "resumed".
-                    const bool anyEdit = fabsf(g_offX) >= 1e-4f || fabsf(g_offY) >= 1e-4f ||
-                                         fabsf(g_offZ) >= 1e-4f || fabsf(g_offT) >= 1e-4f;
-                    if (anyEdit)
+                    bool wasKnown = (s_lastCar[0] != 0);
+                    strncpy_s(s_lastCar, sizeof(s_lastCar), curCar, _TRUNCATE);
+                    strncpy_s(s_lastMode, sizeof(s_lastMode), curMode, _TRUNCATE);
+                    // No XML rebase at bind (see note at RebaseCarXmlForActiveCamera
+                    // removal): the live compose hook applies the resumed offset
+                    // on the game's stock base in the same compose.
+                    RefreshBakedFromXml(curCar, curMode); // restores THIS snapshot's offsets + tilt
+                    SaveAllCarOffsets();
+                    if (g_panel && g_overlayOn) InvalidateRect(g_panel, nullptr, FALSE);
+                    if (wasKnown)
                     {
-                        SLog("overlay: %s [%s] t=%lu, sliders resumed\n",
-                             curCar, curMode, (unsigned long)GetTickCount());
-                        ShowStatus("camera changed - sliders resumed");
-                    }
-                    else
-                    {
-                        SLog("overlay: %s [%s] t=%lu, no saved edits\n",
-                             curCar, curMode, (unsigned long)GetTickCount());
+                        // Only claim a resume when restored values are actually
+                        // non-zero. A stock camera (all-zero entry or no entry)
+                        // must never be reported - or displayed - as "resumed".
+                        const bool anyEdit = fabsf(g_offX) >= 1e-4f || fabsf(g_offY) >= 1e-4f ||
+                                             fabsf(g_offZ) >= 1e-4f || fabsf(g_offT) >= 1e-4f;
+                        if (anyEdit)
+                        {
+                            SLog("overlay: %s [%s] t=%lu, sliders resumed\n",
+                                 curCar, curMode, (unsigned long)GetTickCount());
+                            ShowStatus("camera changed - sliders resumed");
+                        }
+                        else
+                        {
+                            SLog("overlay: %s [%s] t=%lu, no saved edits\n",
+                                 curCar, curMode, (unsigned long)GetTickCount());
+                        }
                     }
                 }
             }
@@ -4620,18 +4825,24 @@ static LRESULT CALLBACK PanelProc(HWND hwnd, UINT msg, WPARAM w, LPARAM l)
                      (double)g_chaseVals[1].rad, (double)g_chaseVals[1].hgt, (double)g_chaseVals[1].tgt, (double)g_chaseTilt[1]);
                 if (ChaseMode())
                 {
-                    if (chaseLoaded) ShowFlash("loaded", "", true);
-                    else             ShowError("cant load");
+                    if (chaseLoaded)
+                    {
+                        ApplyLoadedChaseNow();
+                        ShowFlash("loaded", "", true);
+                    }
+                    else
+                        ShowError("cant load");
                     InvalidateRect(hwnd, nullptr, FALSE);
                     UpdateWindow(hwnd);
                     return 0;
                 }
                 // LoadSavedOffsets shows its own status ("saved offsets
-                // loaded", "nothing saved to load", ...). Do not report
-                // "cant load" just because this car has no CHASE file - that
-                // is unrelated to the driver-camera load and was misleading.
-                LoadSavedOffsets();
-                if (chaseLoaded) ShowFlash("loaded", "", true);
+                // loaded", "nothing saved to load", ...) and reports whether
+                // anything was actually restored. Only flash "loaded" when
+                // the driver offsets really loaded; a CHASE file existing is
+                // unrelated to what the driver sliders show.
+                const bool drvLoaded = LoadSavedOffsets();
+                if (drvLoaded) ShowFlash("loaded", "", true);
                 InvalidateRect(hwnd, nullptr, FALSE);
                 UpdateWindow(hwnd);
                 return 0;

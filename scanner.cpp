@@ -712,8 +712,9 @@ static void*      s_bakeCapObj = nullptr;
 static char       s_bakeCapCar[64] = {0};
 static char       s_bakeCapMode[32] = {0};
 static float      s_vecDeltaSeat[3] = {0,0,0};   // holder's last written seat vec delta
-static CRITICAL_SECTION s_modeLock;
-static bool       s_modeLockReady = false;
+// SRWLOCK_INIT is zero-initialised at load: no lazy InitializeCriticalSection
+// race between the compose/render thread and the watchdog/worker threads.
+static SRWLOCK    s_modeLock = SRWLOCK_INIT;
 static std::atomic<uint32_t> s_modeGen{ 0 };
 static char       s_activeMode[32] = {0};
 
@@ -797,12 +798,7 @@ bool ScannerIsCameraObject(void* obj, const char* mode)
 static int ModeIndex(const char* name)
 {
     if (!name || !name[0]) return -1;
-    if (!s_modeLockReady)
-    {
-        InitializeCriticalSection(&s_modeLock);
-        s_modeLockReady = true;
-    }
-    EnterCriticalSection(&s_modeLock);
+    AcquireSRWLockExclusive(&s_modeLock);
     int idx = -1;
     for (int i = 0; i < s_modeCount; i++)
         if (strcmp(s_modes[i].name, name) == 0) { idx = i; break; }
@@ -811,7 +807,7 @@ static int ModeIndex(const char* name)
         idx = s_modeCount++;
         strncpy_s(s_modes[idx].name, sizeof(s_modes[idx].name), name, _TRUNCATE);
     }
-    LeaveCriticalSection(&s_modeLock);
+    ReleaseSRWLockExclusive(&s_modeLock);
     return idx;
 }
 
@@ -889,12 +885,7 @@ int ScannerInstallDriverBaseTable(uintptr_t table, const char* car)
             bake[k][0] = bake[k][1] = bake[k][2] = 0.0f;
     }
 
-    if (!s_modeLockReady)
-    {
-        InitializeCriticalSection(&s_modeLock);
-        s_modeLockReady = true;
-    }
-    EnterCriticalSection(&s_modeLock);
+    AcquireSRWLockExclusive(&s_modeLock);
 
     const bool newCar = (_stricmp(car, s_drvPrimeCar) != 0);
     if (newCar)
@@ -957,7 +948,7 @@ int ScannerInstallDriverBaseTable(uintptr_t table, const char* car)
              (double)bake[k][0], (double)bake[k][1], (double)bake[k][2],
              (double)target[0], (double)target[1], (double)target[2]);
     }
-    LeaveCriticalSection(&s_modeLock);
+    ReleaseSRWLockExclusive(&s_modeLock);
     return patched;
 }
 
@@ -1065,16 +1056,17 @@ static void UpdateDriverTableEntry(int mi, const char* car, const float v[3])
 // adjustment.
 struct ModeSettings
 {
-    float x = 0.0f, y = 0.0f, z = 0.0f, tilt = 0.0f;
+    float x = 0.0f, y = 0.0f, z = 0.0f, tilt = 0.0f;   // LIVE state applied to the camera
     float bx = 0.0f, by = 0.0f, bz = 0.0f;
     float bt = 0.0f;      // baked tilt (degrees) - what the last APPLY wrote
-    bool  btValid = false; // false: legacy row written before tilt was baked
+    bool  btValid = false; // false: legacy row written before tilt was baked (or an empty all-zero bake)
+    float sx = 0.0f, sy = 0.0f, sz = 0.0f, st = 0.0f;   // last SAVED slider state (LOAD / resume)
+    bool  savedValid = false;
 };
 static std::map<std::string, ModeSettings> s_settings;   // key: "<car>\t<mode>"
 static std::atomic<unsigned long long> s_settingsGen{ 0 };
 static std::atomic<unsigned long long> s_settingsSavedGen{ 0 };
-static CRITICAL_SECTION s_setLock;
-static bool s_setLockReady = false;
+static SRWLOCK s_setLock = SRWLOCK_INIT;
 
 // The map key must be case-insensitive: the zip-claim path produces lowercase
 // ("nis_silviaks_98") and the anchor-table path produces the table spelling
@@ -1322,14 +1314,13 @@ void ScannerSnapToStock()
 
     // Forget every assumption about the camera base: the next compose re-reads
     // it from the game. A RESET must leave nothing of ours behind.
-    if (!s_modeLockReady) { InitializeCriticalSection(&s_modeLock); s_modeLockReady = true; }
-    EnterCriticalSection(&s_modeLock);
+    AcquireSRWLockExclusive(&s_modeLock);
     for (int i = 0; i < s_modeCount; i++)
     {
         s_modes[i].seen = false;
         s_modes[i].written[0] = s_modes[i].written[1] = s_modes[i].written[2] = -1e30f;
     }
-    LeaveCriticalSection(&s_modeLock);
+    ReleaseSRWLockExclusive(&s_modeLock);
 }
 
 // What the game actually loaded for this camera at its last bind: the loose
@@ -1425,8 +1416,7 @@ static void ApplyDriverOffsets(void* obj, const char* car, const char* mode, boo
     float bx = 0.0f, by = 0.0f, bz = 0.0f;
     GetDriverSettingsCached(car, mode, &ox, &oy, &oz, &tilt, &bx, &by, &bz);
 
-    if (!s_modeLockReady) { InitializeCriticalSection(&s_modeLock); s_modeLockReady = true; }
-    EnterCriticalSection(&s_modeLock);
+    AcquireSRWLockExclusive(&s_modeLock);
     if (strcmp(s_activeMode, mode) != 0)
     {
         strncpy_s(s_activeMode, sizeof(s_activeMode), mode, _TRUNCATE);
@@ -1435,7 +1425,7 @@ static void ApplyDriverOffsets(void* obj, const char* car, const char* mode, boo
     s_modes[mi].obj = obj;
     WriteModeOffset(s_modes[mi], obj, ox, oy, oz, bx, by, bz, allowWrite, mi, car);
     MaybeRequestDriverBaseTable(mi, car, s_modes[mi].base);
-    LeaveCriticalSection(&s_modeLock);
+    ReleaseSRWLockExclusive(&s_modeLock);
 }
 // Inactive-object field holder: keeps non-active driver camera objects'
 // fields at their absolute edited values (learned base + offset, NO bake
@@ -1469,10 +1459,9 @@ static DWORD WINAPI DriverHoldThread(LPVOID)
         if (gen != holdGen)
         {
             holdGen = gen;
-            if (!s_modeLockReady) { InitializeCriticalSection(&s_modeLock); s_modeLockReady = true; }
-            EnterCriticalSection(&s_modeLock);
+                    AcquireSRWLockExclusive(&s_modeLock);
             for (int i = 0; i < s_modeCount; i++) s_modes[i].obj = nullptr;
-            LeaveCriticalSection(&s_modeLock);
+            ReleaseSRWLockExclusive(&s_modeLock);
             continue;
         }
 
@@ -2376,14 +2365,14 @@ void ScannerLateInit()
 // ---------------------------------------------------------------------------
 static void EnsureSetLock()
 {
-    if (!s_setLockReady) { InitializeCriticalSection(&s_setLock); s_setLockReady = true; }
+    // s_setLock is an SRWLOCK_INIT static: no runtime init required.
 }
 
 bool ScannerSettingsGet(const char* car, const char* mode, float* x, float* y, float* z, float* tilt)
 {
     EnsureSetLock();
     const std::string key = SettingsKey(car, mode);
-    EnterCriticalSection(&s_setLock);
+    AcquireSRWLockExclusive(&s_setLock);
     auto it = s_settings.find(key);
     const bool found = (it != s_settings.end());
     if (found)
@@ -2400,7 +2389,7 @@ bool ScannerSettingsGet(const char* car, const char* mode, float* x, float* y, f
         if (z)    *z    = 0.0f;
         if (tilt) *tilt = 0.0f;
     }
-    LeaveCriticalSection(&s_setLock);
+    ReleaseSRWLockExclusive(&s_setLock);
     return found;
 }
 
@@ -2422,18 +2411,22 @@ void ScannerSetCarFromToken(const char* token)
     // displayed name already matches: the driver-camera path uses it to
     // corroborate a seat-anchor tie-break and learn the live eye anchor.
     strcpy_s(s_bindCar, sizeof(s_bindCar), pretty);
+    bool changed = false;
+    AcquireSRWLockExclusive(&s_carLock);
     if (strcmp(s_car, carName) != 0)
     {
         SLog("scanner: player car at load -> %s\n", carName);
         strcpy_s(s_car, sizeof(s_car), carName);
-        SaveLastCar(carName);
         s_carCertain.store(true);
         s_carGen.fetch_add(1, std::memory_order_release);
+        changed = true;
     }
     else if (!s_carCertain.load())
     {
         s_carCertain.store(true);
     }
+    ReleaseSRWLockExclusive(&s_carLock);
+    if (changed) SaveLastCar(carName);
 }
 
 // Solid, view-independent car detection: resolve the seat anchor carried by
@@ -2458,11 +2451,31 @@ void ScannerSetCarFromAnchor(uint32_t bits, float anchorY, float anchorZ)
     if (!(anchorY > -0.6f && anchorY < 2.5f && fabsf(anchorZ) > 1e-6f && anchorZ > -1.6f && anchorZ < 1.6f))
         return;
     SLog("scanner: player car (anchor scan) -> %s\n", carName);
+    AcquireSRWLockExclusive(&s_carLock);
     strcpy_s(s_car, sizeof(s_car), carName);
-    SaveLastCar(carName);
     strcpy_s(s_bindCar, sizeof(s_bindCar), matched);
     s_carCertain.store(true);
     s_carGen.fetch_add(1, std::memory_order_release);
+    ReleaseSRWLockExclusive(&s_carLock);
+    SaveLastCar(carName);
+}
+
+bool ScannerSnapshotCarMode(char* car, size_t carCap, char* mode, size_t modeCap,
+                            uint32_t* carGen, uint32_t* modeGen)
+{
+    if (!car || !carCap || !mode || !modeCap) return false;
+    car[0] = 0; mode[0] = 0;
+    AcquireSRWLockShared(&s_carLock);
+    const uint32_t cg = s_carGen.load(std::memory_order_acquire);
+    strncpy_s(car, carCap, s_car, _TRUNCATE);
+    ReleaseSRWLockShared(&s_carLock);
+    AcquireSRWLockExclusive(&s_modeLock);
+    const uint32_t mg = s_modeGen.load(std::memory_order_acquire);
+    strncpy_s(mode, modeCap, s_activeMode, _TRUNCATE);
+    ReleaseSRWLockExclusive(&s_modeLock);
+    if (carGen) *carGen = cg;
+    if (modeGen) *modeGen = mg;
+    return true;
 }
 
 void ScannerSettingsSet(const char* car, const char* mode, float x, float y, float z, float tilt)
@@ -2470,19 +2483,67 @@ void ScannerSettingsSet(const char* car, const char* mode, float x, float y, flo
     if (!car || !car[0]) return;
     EnsureSetLock();
     const std::string key = SettingsKey(car, mode);
-    EnterCriticalSection(&s_setLock);
+    AcquireSRWLockExclusive(&s_setLock);
     auto it = s_settings.find(key);
+    const bool nonzero = (x != 0.0f || y != 0.0f || z != 0.0f || tilt != 0.0f);
+    // A non-zero live edit is also the new saved state. A temporary all-zero
+    // state (ZERO button, stock camera) must NEVER overwrite the saved state,
+    // otherwise LOAD cannot restore the user's offsets after pressing ZERO.
     if (it != s_settings.end() &&
         it->second.x == x && it->second.y == y &&
-        it->second.z == z && it->second.tilt == tilt)
+        it->second.z == z && it->second.tilt == tilt &&
+        (!nonzero || (it->second.savedValid &&
+                      it->second.sx == x && it->second.sy == y &&
+                      it->second.sz == z && it->second.st == tilt)))
     {
-        LeaveCriticalSection(&s_setLock);
+        ReleaseSRWLockExclusive(&s_setLock);
         return;
     }
     ModeSettings& e = s_settings[key];
     e.x = x; e.y = y; e.z = z; e.tilt = tilt;
+    if (nonzero)
+    {
+        e.sx = x; e.sy = y; e.sz = z; e.st = tilt;
+        e.savedValid = true;
+    }
     s_settingsGen.fetch_add(1, std::memory_order_release);
-    LeaveCriticalSection(&s_setLock);
+    ReleaseSRWLockExclusive(&s_setLock);
+}
+
+bool ScannerSettingsSavedGet(const char* car, const char* mode, float* x, float* y, float* z, float* tilt)
+{
+    if (!car || !car[0]) return false;
+    EnsureSetLock();
+    const std::string key = SettingsKey(car, mode);
+    AcquireSRWLockExclusive(&s_setLock);
+    auto it = s_settings.find(key);
+    bool found = false;
+    float vx = 0, vy = 0, vz = 0, vt = 0;
+    if (it != s_settings.end())
+    {
+        if (it->second.savedValid)
+        {
+            vx = it->second.sx; vy = it->second.sy; vz = it->second.sz; vt = it->second.st;
+            found = true;
+        }
+        else if (it->second.x != 0.0f || it->second.y != 0.0f ||
+                 it->second.z != 0.0f || it->second.tilt != 0.0f)
+        {
+            // Safety net for entries created without going through the setter
+            // (or loaded from a file without the saved columns).
+            vx = it->second.x; vy = it->second.y; vz = it->second.z; vt = it->second.tilt;
+            found = true;
+        }
+    }
+    ReleaseSRWLockExclusive(&s_setLock);
+    if (found)
+    {
+        if (x) *x = vx;
+        if (y) *y = vy;
+        if (z) *z = vz;
+        if (tilt) *tilt = vt;
+    }
+    return found;
 }
 
 void ScannerSettingsForget(const char* car, const char* mode)
@@ -2490,10 +2551,10 @@ void ScannerSettingsForget(const char* car, const char* mode)
     if (!car || !car[0]) return;
     EnsureSetLock();
     const std::string key = SettingsKey(car, mode);
-    EnterCriticalSection(&s_setLock);
+    AcquireSRWLockExclusive(&s_setLock);
     if (s_settings.erase(key) > 0)
         s_settingsGen.fetch_add(1, std::memory_order_release);
-    LeaveCriticalSection(&s_setLock);
+    ReleaseSRWLockExclusive(&s_setLock);
 }
 
 void ScannerSettingsForgetCar(const char* car)
@@ -2504,13 +2565,13 @@ void ScannerSettingsForgetCar(const char* car)
     for (size_t i = 0; car[i]; i++)
         lc += (car[i] >= 'A' && car[i] <= 'Z') ? (char)(car[i] + 32) : car[i];
     const std::string prefix = lc + "\t";
-    EnterCriticalSection(&s_setLock);
+    AcquireSRWLockExclusive(&s_setLock);
     bool erased = false;
     for (auto it = s_settings.begin(); it != s_settings.end(); )
         if (it->first.compare(0, prefix.size(), prefix) == 0) { it = s_settings.erase(it); erased = true; }
         else ++it;
     if (erased) s_settingsGen.fetch_add(1, std::memory_order_release);
-    LeaveCriticalSection(&s_setLock);
+    ReleaseSRWLockExclusive(&s_setLock);
 }
 
 void ScannerSettingsBakedSet(const char* car, const char* mode, float bx, float by, float bz, float bt)
@@ -2518,18 +2579,18 @@ void ScannerSettingsBakedSet(const char* car, const char* mode, float bx, float 
     if (!car || !car[0]) return;
     EnsureSetLock();
     const std::string key = SettingsKey(car, mode);
-    EnterCriticalSection(&s_setLock);
+    AcquireSRWLockExclusive(&s_setLock);
     auto it = s_settings.find(key);
     if (it != s_settings.end() && it->second.bx == bx && it->second.by == by &&
         it->second.bz == bz && it->second.bt == bt && it->second.btValid)
     {
-        LeaveCriticalSection(&s_setLock);
+        ReleaseSRWLockExclusive(&s_setLock);
         return;
     }
     ModeSettings& e = s_settings[key];
     e.bx = bx; e.by = by; e.bz = bz; e.bt = bt; e.btValid = true;
     s_settingsGen.fetch_add(1, std::memory_order_release);
-    LeaveCriticalSection(&s_setLock);
+    ReleaseSRWLockExclusive(&s_setLock);
     // Nothing else to do: the subtraction uses s_loadedBake (what the game
     // actually has), so rewriting the marker cannot move the camera.
 }
@@ -2541,17 +2602,17 @@ void ScannerSettingsBakedUpdatePos(const char* car, const char* mode, float bx, 
     if (!car || !car[0]) return;
     EnsureSetLock();
     const std::string key = SettingsKey(car, mode);
-    EnterCriticalSection(&s_setLock);
+    AcquireSRWLockExclusive(&s_setLock);
     auto it = s_settings.find(key);
     if (it != s_settings.end() && it->second.bx == bx && it->second.by == by && it->second.bz == bz)
     {
-        LeaveCriticalSection(&s_setLock);
+        ReleaseSRWLockExclusive(&s_setLock);
         return;
     }
     ModeSettings& e = s_settings[key];
     e.bx = bx; e.by = by; e.bz = bz;
     s_settingsGen.fetch_add(1, std::memory_order_release);
-    LeaveCriticalSection(&s_setLock);
+    ReleaseSRWLockExclusive(&s_setLock);
     // See above: the camera follows s_loadedBake, not this marker.
 }
 
@@ -2560,7 +2621,7 @@ bool ScannerSettingsBakedGet(const char* car, const char* mode, float* bx, float
 {
     EnsureSetLock();
     const std::string key = SettingsKey(car, mode);
-    EnterCriticalSection(&s_setLock);
+    AcquireSRWLockExclusive(&s_setLock);
     auto it = s_settings.find(key);
     const bool found = (it != s_settings.end());
     if (bx) *bx = found ? it->second.bx : 0.0f;
@@ -2568,7 +2629,7 @@ bool ScannerSettingsBakedGet(const char* car, const char* mode, float* bx, float
     if (bz) *bz = found ? it->second.bz : 0.0f;
     if (bt) *bt = (found && it->second.btValid) ? it->second.bt : 0.0f;
     if (btValid) *btValid = (found && it->second.btValid);
-    LeaveCriticalSection(&s_setLock);
+    ReleaseSRWLockExclusive(&s_setLock);
     return found;
 }
 
@@ -2707,14 +2768,14 @@ static int LoadSettingsFileIntoMap(const std::string& path, int& logged)
     if (!f) return 0;
     int count = 0;
     char line[512];
-    EnterCriticalSection(&s_setLock);
+    AcquireSRWLockExclusive(&s_setLock);
     while (fgets(line, sizeof(line), f))
     {
-        // split on tabs
-        char* fields[4] = { nullptr, nullptr, nullptr, nullptr };
+        // split on tabs: car \t mode \t live x y z tilt \t baked x y z tilt \t saved x y z tilt
+        char* fields[5] = { nullptr, nullptr, nullptr, nullptr, nullptr };
         int nf = 0;
         char* p = line;
-        while (nf < 4)
+        while (nf < 5)
         {
             fields[nf++] = p;
             char* t = strchr(p, '\t');
@@ -2728,7 +2789,13 @@ static int LoadSettingsFileIntoMap(const std::string& path, int& logged)
         char mode[32] = "Dash";
         const char* nums = nullptr;
         const char* bakedNums = nullptr;
-        if (nf >= 3) { strncpy_s(mode, sizeof(mode), fields[1], _TRUNCATE); nums = fields[2]; bakedNums = fields[3]; }
+        const char* savedNums = nullptr;
+        if (nf >= 3) {
+            strncpy_s(mode, sizeof(mode), fields[1], _TRUNCATE);
+            nums = fields[2];
+            if (nf >= 4) bakedNums = fields[3];
+            if (nf >= 5) savedNums = fields[4];
+        }
         else { nums = fields[1]; }
 
         float x = 0, y = 0, z = 0, t = 0;
@@ -2737,13 +2804,31 @@ static int LoadSettingsFileIntoMap(const std::string& path, int& logged)
         bool btValid = false;
         if (bakedNums) {
             int n = sscanf_s(bakedNums, "%f %f %f %f", &bx, &by, &bz, &bt);
-            if (n >= 4) btValid = true;
+            // An all-zero baked half means "never APPLY-baked", even if the
+            // row carries four numbers (older saves always wrote them). Treat
+            // it as invalid so LOAD does not restore zeros as a "bake".
+            if (n >= 4 && (bx != 0.0f || by != 0.0f || bz != 0.0f || bt != 0.0f))
+                btValid = true;
+            else
+                bx = by = bz = bt = 0.0f;
+        }
+
+        float sx = x, sy = y, sz = z, st = t;
+        bool savedValid = (x != 0.0f || y != 0.0f || z != 0.0f || t != 0.0f);
+        if (savedNums) {
+            float fx = 0, fy = 0, fz = 0, ft = 0;
+            if (sscanf_s(savedNums, "%f %f %f %f", &fx, &fy, &fz, &ft) == 4)
+            {
+                sx = fx; sy = fy; sz = fz; st = ft;
+                savedValid = (fx != 0.0f || fy != 0.0f || fz != 0.0f || ft != 0.0f);
+            }
         }
 
         const std::string key = SettingsKey(fields[0], mode);
         ModeSettings& e = s_settings[key];
         e.x = x; e.y = y; e.z = z; e.tilt = t;
         e.bx = bx; e.by = by; e.bz = bz; e.bt = bt; e.btValid = btValid;
+        e.sx = sx; e.sy = sy; e.sz = sz; e.st = st; e.savedValid = savedValid;
         count++;
         if (x || y || z || t)
         {
@@ -2753,7 +2838,7 @@ static int LoadSettingsFileIntoMap(const std::string& path, int& logged)
             }
         }
     }
-    LeaveCriticalSection(&s_setLock);
+    ReleaseSRWLockExclusive(&s_setLock);
     fclose(f);
     return count;
 }
@@ -2788,9 +2873,9 @@ void ScannerSettingsLoad()
         SLog("scanner: no settings files found in %s\n", dir.c_str());
 
     LoadLastCar();
-    EnterCriticalSection(&s_setLock);
+    AcquireSRWLockExclusive(&s_setLock);
     const int total = (int)s_settings.size();
-    LeaveCriticalSection(&s_setLock);
+    ReleaseSRWLockExclusive(&s_setLock);
     SLog("scanner: loaded %d per-car/per-camera settings from %d file(s) (last car: %s)\n", total, filesRead,
          s_lastCar[0] ? s_lastCar : "-");
 }
@@ -2805,7 +2890,7 @@ void ScannerSettingsSave()
 
     // Snapshot the map grouped by car (key is "<lowercase car>\t<mode>").
     std::map<std::string, std::string> byCar;
-    EnterCriticalSection(&s_setLock);
+    AcquireSRWLockExclusive(&s_setLock);
     for (std::map<std::string, ModeSettings>::const_iterator it = s_settings.begin();
          it != s_settings.end(); ++it)
     {
@@ -2815,7 +2900,9 @@ void ScannerSettingsSave()
         // recreated from zero rows on the next save.
         const ModeSettings& ms = it->second;
         if (ms.x == 0.0f && ms.y == 0.0f && ms.z == 0.0f && ms.tilt == 0.0f &&
-            ms.bx == 0.0f && ms.by == 0.0f && ms.bz == 0.0f && ms.bt == 0.0f)
+            ms.bx == 0.0f && ms.by == 0.0f && ms.bz == 0.0f && ms.bt == 0.0f &&
+            !ms.savedValid &&
+            ms.sx == 0.0f && ms.sy == 0.0f && ms.sz == 0.0f && ms.st == 0.0f)
             continue;
         size_t tab = it->first.find('\t');
         std::string car = (tab == std::string::npos) ? it->first : it->first.substr(0, tab);
@@ -2826,21 +2913,23 @@ void ScannerSettingsSave()
         // orphan cleanup below delete any such stale file.
         if (car.find("traffic") != std::string::npos) continue;
         char buf[512];
-        snprintf(buf, sizeof(buf), "%s\t%s\t%.4f %.4f %.4f %.4f\t%.6f %.6f %.6f %.6f\n",
+        snprintf(buf, sizeof(buf), "%s\t%s\t%.4f %.4f %.4f %.4f\t%.6f %.6f %.6f %.6f\t%.4f %.4f %.4f %.4f\n",
                  car.c_str(), mode.c_str(),
-                 (double)it->second.x, (double)it->second.y,
-                 (double)it->second.z, (double)it->second.tilt,
-                 (double)it->second.bx, (double)it->second.by, (double)it->second.bz,
-                 (double)it->second.bt);
+                 (double)ms.x, (double)ms.y,
+                 (double)ms.z, (double)ms.tilt,
+                 (double)ms.bx, (double)ms.by, (double)ms.bz,
+                 (double)ms.bt,
+                 (double)ms.sx, (double)ms.sy,
+                 (double)ms.sz, (double)ms.st);
         byCar[car] += buf;
     }
-    LeaveCriticalSection(&s_setLock);
+    ReleaseSRWLockExclusive(&s_setLock);
 
     // Write one file per car. Saved every interval - do not spam the log,
     // and skip files whose content is unchanged.
     const char* kHeader =
         "# FH6 Cam Tool - per-car, per-camera-mode offsets\n"
-        "# <car>\t<camera mode>\t<x> <y> <z> <tilt>\t<baked x> <baked y> <baked z> <baked tilt>\n";
+        "# <car>\t<camera mode>\t<live x> <y> <z> <tilt>\t<baked x> <baked y> <baked z> <baked tilt>\t<saved x> <y> <z> <tilt>\n";
     bool allOk = true;
     for (std::map<std::string, std::string>::const_iterator it = byCar.begin(); it != byCar.end(); ++it)
     {
@@ -2990,8 +3079,7 @@ bool ScannerStockRF(const char* car, float out[3])
 // jumping to a stale position.
 void ScannerSetTrackedBase(float bx, float by, float bz)
 {
-    if (!s_modeLockReady) { InitializeCriticalSection(&s_modeLock); s_modeLockReady = true; }
-    EnterCriticalSection(&s_modeLock);
+    AcquireSRWLockExclusive(&s_modeLock);
     for (int i = 0; i < s_modeCount; i++)
     {
         ModeState& st = s_modes[i];
@@ -3006,7 +3094,7 @@ void ScannerSetTrackedBase(float bx, float by, float bz)
             st.written[3] = st.base[3];
         }
     }
-    LeaveCriticalSection(&s_modeLock);
+    ReleaseSRWLockExclusive(&s_modeLock);
 }
 
 bool ScannerInCar() { return s_camInCar.load(); }
@@ -3093,10 +3181,9 @@ float ScannerTiltRadians(const char* mode)
 const char* ScannerActiveMode()
 {
     static char buf[32];
-    if (!s_modeLockReady) { buf[0] = 0; return buf; }
-    EnterCriticalSection(&s_modeLock);
+    AcquireSRWLockExclusive(&s_modeLock);
     strncpy_s(buf, sizeof(buf), s_activeMode, _TRUNCATE);
-    LeaveCriticalSection(&s_modeLock);
+    ReleaseSRWLockExclusive(&s_modeLock);
     return buf;
 }
 
